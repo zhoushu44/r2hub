@@ -294,6 +294,17 @@ acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|'></textarea>
   </div>
 </div>
 
+<div class="modal-mask" id="confirmModal" onclick="if(event.target===this)confirmResolve(false)">
+  <div class="modal" style="width:min(430px,100%)">
+    <h3 id="confirmTitle">确认操作</h3>
+    <p id="confirmText" style="color:var(--dim);font-size:13.5px;line-height:1.7;margin:10px 0 20px"></p>
+    <div class="row" style="justify-content:flex-end;gap:10px">
+      <button class="ghost" onclick="confirmResolve(false)">取消</button>
+      <button id="confirmOkBtn" onclick="confirmResolve(true)">确定</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-mask" id="paramHelpModal" onclick="if(event.target===this)this.classList.remove('show')">
   <div class="modal">
     <h3>❓ R2 桶参数获取教程</h3>
@@ -487,7 +498,7 @@ async function saveBucket() {
   toast(editingId ? '已更新' : '已添加'); resetForm(); loadBuckets();
 }
 async function delBucket(id) {
-  if (!confirm('确定删除该桶配置？（只解除接入，不删除云端对象；如需清空远端可在地址加 ?purge=true）')) return;
+  if (!(await uiConfirm('确定删除该桶配置？<br><span class="muted" style="font-size:12.5px">只解除接入，不删除云端对象；如需连云端对象一起清空，先在桶设置里确认。</span>', {title: '删除桶 ' + id, okText: '删除', danger: true}))) return;
   try { await api('/api/buckets/' + id, {method:'DELETE'}); toast('已删除'); loadBuckets(); } catch (e) { toast(e.message, true); }
 }
 
@@ -516,7 +527,7 @@ async function bulkImport() {
 async function applyExpireAll() {
   const days = parseInt($('#expireAllSel').value);
   const label = days ? `${days} 天` : '永久保存';
-  if (!confirm(`把所有桶的图片时效设为「${label}」？（到期图片会在每小时清理时自动删除，不可恢复）`)) return;
+  if (!(await uiConfirm(`把<b>所有桶</b>的图片时效设为「<b>${label}</b>」？<br><span class="muted" style="font-size:12.5px">到期图片会在每小时清理时自动删除（云端对象 + 记录），不可恢复。</span>`, {title: '应用图片时效', okText: '应用'}))) return;
   try {
     const r = await api('/api/buckets/expire_all', {method:'PUT', json: {expire_days: days}});
     toast(`已应用到 ${r.updated} 个桶：${label}`);
@@ -528,7 +539,7 @@ async function applyExpireAll() {
 async function provisionAll() {
   const lines = $('#provText').value.split('\n').filter(l => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return toast('没有可开通的行', true);
-  if (!confirm(`将开通 ${lines.length} 个账号，每个会调用 CF API（含 DNSHE 时等域名激活，可能 1-10 分钟/个）。继续？`)) return;
+  if (!(await uiConfirm(`将开通 <b>${lines.length}</b> 个账号。<br><span class="muted" style="font-size:12.5px">每个会调用 CF API；含 DNSHE 时需等域名激活，约 1-10 分钟/个。逐行串行执行。</span>`, {title: '开始自动开通', okText: '开始'}))) return;
   const log = $('#provLog'); log.classList.remove('hidden'); log.textContent = '';
   const btn = $('#provBtn'); btn.disabled = true;
   $('#provState').textContent = '运行中'; $('#provState').className = 'badge warn';
@@ -599,7 +610,7 @@ async function loadImages() {
   } catch (e) {}
 }
 async function delImage(id) {
-  if (!confirm('删除该图片？云端对象会一并删除')) return;
+  if (!(await uiConfirm('删除该图片？<br><span class="muted" style="font-size:12.5px">云端对象会一并删除，链接立即失效。</span>', {title: '删除图片 #' + id, okText: '删除', danger: true}))) return;
   try { await api('/api/images/' + id, {method:'DELETE'}); toast('已删除'); loadBuckets(); loadImages(); } catch (e) { toast(e.message, true); }
 }
 function page(d) { const p = imgPage + d; if (p < 0) return; imgPage = p; loadImages(); }
@@ -633,11 +644,29 @@ async function toggleKey(id, cur) {
   try { await api('/api/keys/' + id, {method:'PUT', json:{enabled: !cur}}); loadKeys(); } catch (e) { toast(e.message, true); }
 }
 async function delKey(id) {
-  if (!confirm('删除该密钥？使用它的程序将立即失去上传权限')) return;
+  if (!(await uiConfirm('删除该密钥？<br><span class="muted" style="font-size:12.5px">使用它的程序将立即失去上传权限。</span>', {title: '删除 API 密钥', okText: '删除', danger: true}))) return;
   try { await api('/api/keys/' + id, {method:'DELETE'}); toast('已删除'); loadKeys(); } catch (e) { toast(e.message, true); }
 }
 
 function showParamHelp() { document.getElementById('paramHelpModal').classList.add('show'); }
+
+/* 统一确认弹窗（替代原生 confirm）：uiConfirm(text, {title, okText, danger}) -> Promise<bool> */
+let confirmResolve = null;
+function uiConfirm(text, opts = {}) {
+  return new Promise(resolve => {
+    confirmResolve = v => { $('#confirmModal').classList.remove('show'); confirmResolve = null; resolve(v); };
+    $('#confirmTitle').textContent = opts.title || '确认操作';
+    $('#confirmText').innerHTML = text;
+    const btn = $('#confirmOkBtn');
+    btn.textContent = opts.okText || '确定';
+    btn.style.background = opts.danger ? 'var(--err)' : '';
+    btn.onmouseenter = () => { btn.style.background = opts.danger ? '#b91c1c' : ''; };
+    btn.onmouseleave = () => { btn.style.background = opts.danger ? 'var(--err)' : ''; };
+    $('#confirmModal').classList.add('show');
+    btn.focus();
+  });
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && confirmResolve) confirmResolve(false); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') document.getElementById('paramHelpModal').classList.remove('show'); });
 
 $('#tokenInput').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
