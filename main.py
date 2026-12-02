@@ -561,6 +561,100 @@ async def upload(
     )
 
 
+SMART_THRESHOLD_MB = float(os.environ.get("SMART_THRESHOLD_MB", "1"))
+SMART_ENABLED = os.environ.get("SMART_UPLOAD", "1") != "0"
+
+
+@app.post("/smart_upload")
+async def smart_upload(
+    request: Request,
+    bucket: Optional[str] = Query(None),
+    filename: str = Query(""),
+    content_type: str = Query(""),
+    mode: str = Query("auto"),  # auto | direct | proxy
+    _=Depends(auth_upload),
+):
+    """统一入口：小文件走服务器中转（multipart 一次搞定），大文件 307 重定向到预签名直传。
+
+    用法：把**原始字节**作为请求体 PUT/POST 过来（不是 multipart），跟随 307 时
+    客户端会把整个字节体重新发往 R2 —— requests/httpx 默认行为即正确。
+    返回结构与 /upload 完全一致。
+    """
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "空文件（原始字节作为请求体，非 multipart）")
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"文件超过 {MAX_UPLOAD_MB}MB 限制")
+    base = str(request.base_url).rstrip("/")
+    ctype = request.headers.get("Content-Type", "")
+    if not ctype or ctype.startswith("multipart/") or ctype == "application/x-www-form-urlencoded":
+        ctype = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    fname = os.path.basename(filename or "")
+
+    use_direct = mode == "direct" or (mode == "auto" and SMART_ENABLED and len(data) >= SMART_THRESHOLD_MB * 1024 * 1024)
+    if use_direct:
+        from fastapi.responses import Response
+
+        presign_result = _presign_core(fname, len(data), ctype, bucket, base)
+        resp = Response(status_code=307)
+        resp.headers["Location"] = presign_result["upload_url"]
+        # carry the info the client needs after following the redirect
+        resp.headers["X-R2Hub-Key"] = presign_result["key"]
+        resp.headers["X-R2Hub-Short-Url"] = presign_result["short_url"]
+        resp.headers["X-R2Hub-Url"] = presign_result["url"]
+        resp.headers["X-R2Hub-Bucket"] = presign_result["bucket"]
+        resp.headers["Access-Control-Expose-Headers"] = "Location, X-R2Hub-Key, X-R2Hub-Short-Url, X-R2Hub-Url, X-R2Hub-Bucket"
+        return resp
+    return await asyncio.to_thread(_do_upload_sync, data, fname, ctype, base, bucket)
+
+
+def _presign_core(filename: str, size: int, content_type: str, bucket_param: Optional[str], base: str) -> dict:
+    """Shared presign logic (used by /api/presign and /smart_upload)."""
+    max_bytes = MAX_BUCKET_GB * 1024**3
+    with db() as conn:
+        try:
+            candidates = get_candidates(conn, bucket_param)
+        except RuntimeError as e:
+            raise HTTPException(400, str(e))
+        target = None
+        for cand in candidates:
+            if cand["failed_count"] >= UNHEALTHY_FAILS:
+                continue
+            if cand["used"] + max(size, 0) >= max_bytes:
+                continue
+            target = cand
+            break
+        if target is None:
+            raise HTTPException(502, "没有可用容量的桶，请接入新账号")
+        key = gen_key(filename, content_type)
+        params: dict = {"Bucket": target["bucket"], "Key": key}
+        if content_type:
+            params["ContentType"] = content_type
+        try:
+            upload_url = make_client(target).generate_presigned_url("put_object", Params=params, ExpiresIn=900)
+        except Exception as e:
+            import logging
+
+            logging.getLogger("uvicorn.error").warning(f"presign failed bucket={target['label']}: {e!r}")
+            raise HTTPException(502, f"生成签名失败: {str(e)[:300]}")
+        image_id = insert_returning_id(
+            conn,
+            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES(?,?,?,?,?)",
+            (target["id"], key, os.path.basename(filename or key), max(size, 0), content_type),
+        )
+    url = direct_url(target, key, base)
+    return {
+        "id": image_id,
+        "upload_url": upload_url,
+        "expires_in": 900,
+        "method": "PUT",
+        "url": url,
+        "short_url": f"{base}/b/{key}",
+        "bucket": target["label"],
+        "key": key,
+    }
+
+
 def _do_upload_sync(
     data: bytes,
     filename: str,
@@ -631,49 +725,7 @@ def presign(p: PresignIn, request: Request, _=Depends(auth_upload)):
         raise HTTPException(413, f"文件超过 {MAX_UPLOAD_MB}MB 限制")
     base = str(request.base_url).rstrip("/")
     content_type = p.content_type or mimetypes.guess_type(p.filename)[0] or ""
-    max_bytes = MAX_BUCKET_GB * 1024**3
-    with db() as conn:
-        try:
-            candidates = get_candidates(conn, p.bucket)
-        except RuntimeError as e:
-            raise HTTPException(400, str(e))
-        target = None
-        for cand in candidates:
-            if cand["failed_count"] >= UNHEALTHY_FAILS:
-                continue
-            if cand["used"] + max(p.size, 0) >= max_bytes:
-                continue
-            target = cand
-            break
-        if target is None:
-            raise HTTPException(502, "没有可用容量的桶，请接入新账号")
-        key = gen_key(p.filename, content_type)
-        params: dict = {"Bucket": target["bucket"], "Key": key}
-        if content_type:
-            params["ContentType"] = content_type
-        try:
-            upload_url = make_client(target).generate_presigned_url("put_object", Params=params, ExpiresIn=900)
-        except Exception as e:
-            import logging
-
-            logging.getLogger("uvicorn.error").warning(f"presign failed bucket={target['label']}: {e!r}")
-            raise HTTPException(502, f"生成签名失败: {str(e)[:300]}")
-        image_id = insert_returning_id(
-            conn,
-            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES(?,?,?,?,?)",
-            (target["id"], key, os.path.basename(p.filename or key), max(p.size, 0), content_type),
-        )
-    url = direct_url(target, key, base)
-    return {
-        "id": image_id,
-        "upload_url": upload_url,
-        "expires_in": 900,
-        "method": "PUT",
-        "url": url,
-        "short_url": f"{base}/b/{key}",
-        "bucket": target["label"],
-        "key": key,
-    }
+    return _presign_core(p.filename, p.size, content_type, p.bucket, base)
 
 
 class PresignConfirmIn(BaseModel):
