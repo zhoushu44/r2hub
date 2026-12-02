@@ -2,17 +2,21 @@
 
 > 多账号 Cloudflare R2 聚合图床 · 一个接口上传，一套永久直链
 
-把任意多个 Cloudflare 账号的免费 R2 桶接入同一个面板：统一 API 上传、自动轮询分发额度、坏号自动切换、图片永久直链对外访问。单用户设计，中文界面，Docker 一条命令部署。
+把任意多个 Cloudflare 账号的免费 R2 桶接入同一个面板：统一 API 上传、自动轮询分摊额度、操作次数/存储双重配额防护、坏号自动切换、图片永久直链对外访问。单用户设计，中文界面，Docker 一条命令部署。
+
+**生产实例**：https://r2hub.86969678.xyz （管理面板 + API + 短链入口，文档见 [/docs](https://r2hub.86969678.xyz/docs)）
 
 ## 功能特性
 
 - **自动开通（Global API Key）** — 只给 CF 邮箱 + Global API Key，服务端自动建桶 / 建 Token / 派生 S3 密钥；加 DNSHE Key 连域名一起自动注册并委托给 CF，100 个账号 100 行粘贴即接入
-- **多账号桶管理** — 每个桶独立凭证（Account ID / AK / SK），支持批量导入（JSON 数组或每行一条）；每个桶可单独设巡检间隔
-- **轮询分发 + 故障切换** — 上传自动在健康桶间均摊；某号临时故障自动换下一个重试
-- **容量配额防护** — 单桶累计超 `MAX_BUCKET_GB`（默认 9.5G）自动跳过，杜绝超额扣费
-- **自动巡检** — 后台定时检查所有桶连通性，鉴权失败死号自动停用
-- **统一短链** — `/b/{key}` 一个域名入口，302 跳转到对应桶公开域名，隐藏真实归属
-- **预签名直传** — 图片字节绕过服务器直达 R2，VPS 流量趋近于零
+- **统一上传入口 /smart_upload** — 程序只管发字节：<1MB 服务器中转一次搞定，≥1MB 自动改预签名直传（字节直飞 R2，实测快 3 倍），返回结构一致
+- **双重免费额度防护** — 存储（9.5G/桶）+ **操作次数**（Class A 写 95万/月、Class B 读 950万/月，对齐 R2 免费层）双计数，超限桶自动从轮询中剔除，杜绝超额扣费
+- **图片自动过期** — 每桶可设 1/3/7/30 天或永久，每小时自动清理（R2 对象 + 记录一起删）；删除免费，清理不消耗配额
+- **多账号桶管理** — 每个桶独立凭证，支持批量导入（JSON 数组或每行一条）；每桶可单独设巡检间隔
+- **轮询分发 + 故障切换** — 上传自动在健康桶间均摊（并发下精确均匀）；某号临时故障自动换下一个重试
+- **统一短链 /b/{key}** — 302 跳转到当前所在桶的公开域名；**桶迁移/换号后链接不死**，业务库存 short_url 即可
+- **自动巡检** — 后台按桶各自间隔检查连通性（默认每天，HeadBucket 也耗 Class B 配额），鉴权失败死号自动停用
+- **反代友好** — 设 `PUBLIC_BASE` 即返回公网可用的链接，nginx + HTTPS 部署开箱即用
 - **API 密钥** — 程序用独立密钥，与管理员密码隔离，可启停/删除/记录使用时间
 - **双数据库后端** — 默认 SQLite 零依赖；设 `DATABASE_URL` 切 PostgreSQL 支持多 worker 高并发
 - **中文管理页 + 公开 API 文档** — 文档页无需登录可直接分享
@@ -133,8 +137,8 @@ print(p["short_url"])                      # 两种模式返回结构一致
 
 | 字段 | 说明 |
 |------|------|
-| `short_url` | 统一短链 `/b/{key}`，302 到真实地址，**对外分享首选** |
-| `url` | 桶公开域名的永久直链 |
+| `short_url` | 统一短链 `{PUBLIC_BASE}/b/{key}`，302 到当前所在桶，**对外分享首选**（桶迁移/换号后链接不死） |
+| `url` | 桶公开域名的永久直链（CF 边缘直接出图） |
 | `proxied_url` | 未绑域名时走平台代理的通道 |
 | `bucket` / `key` | 实际落桶与对象路径（删除、排查用） |
 
@@ -144,10 +148,15 @@ print(p["short_url"])                      # 两种模式返回结构一致
 |------|------|------|
 | `ADMIN_TOKEN` | `zs1236547` | 管理员密码（网页登录 + 全部 API）。**公网部署务必修改** |
 | `PORT` | `8100` | 服务端口 |
+| `PUBLIC_BASE` | 空 | **反代部署必配**：对外基础地址（如 `https://r2hub.86969678.xyz`），设置后返回的链接公网直接可用 |
 | `MAX_UPLOAD_MB` | `50` | 单文件上传上限（MB） |
-| `MAX_BUCKET_GB` | `9.5` | 单桶平台内累计容量阈值，超过自动跳过 |
+| `MAX_BUCKET_GB` | `9.5` | 单桶累计容量阈值，超过自动跳过 |
+| `MAX_CLASS_A_MONTH` | `950000` | 单桶月度写操作上限（R2 免费层 100 万/月），超限桶自动从轮询剔除 |
+| `MAX_CLASS_B_MONTH` | `9500000` | 单桶月度读操作上限（免费层 1000 万/月） |
+| `CHECK_INTERVAL_MIN` | `1440` | 全局巡检间隔（分钟），每桶可用 `check_interval_min` 覆盖；HeadBucket 耗 Class B，默认每天 |
+| `SMART_THRESHOLD_MB` | `1` | `/smart_upload` 直传阈值：≥ 此大小走两步直传，< 走中转 |
+| `SMART_UPLOAD` | `1` | 设 `0` 关闭 smart_upload 自动分流 |
 | `UNHEALTHY_FAILS` | `5` | 连续失败次数达到后标记异常优先跳过 |
-| `CHECK_INTERVAL_MIN` | `60` | 自动巡检间隔（分钟），设 0 关闭 |
 | `THREADPOOL_TOKENS` | `100` | 同步线程池大小（同时处理的 S3 操作数） |
 | `WORKERS` | `1` | uvicorn 进程数；compose 默认 2，多 worker 建议配 PostgreSQL |
 | `DATABASE_URL` | 空 = SQLite | PostgreSQL 连接串，compose 默认指向内置 PG |
@@ -162,7 +171,7 @@ print(p["short_url"])                      # 两种模式返回结构一致
 
 ## Docker 镜像发布（CI 自动化）
 
-push 到 `main` 分支 → GitHub Actions 自动：amd64 冒烟测试 → 多架构（amd64+arm64）构建 → 推送 `zhoushu1/r2hub:1.0` 和 `:latest` 双标签。
+push 到 `main` 分支 → GitHub Actions 自动：amd64 冒烟测试 → 多架构（amd64+arm64）构建 → 推送 `zhoushu1/r2hub:1.2` 和 `:latest` 双标签。
 
 所需仓库 Secrets：`DOCKER_HUB_USERNAME`、`DOCKER_HUB_TOKEN`（Docker Hub Access Token）。发新版本只需修改 workflow 中 `VERSION:` 一行再 push。master 分支 push 仅构建验证不推送。
 
@@ -170,18 +179,24 @@ push 到 `main` 分支 → GitHub Actions 自动：amd64 冒烟测试 → 多架
 
 | 项 | 值 |
 |----|----|
-| API 地址 | `http://你的地址:8100/upload` |
+| API 地址 | `https://你的地址/upload`（本站示例：`https://r2hub.86969678.xyz/upload`） |
 | POST 参数名 | `file` |
 | JSON 路径 | `url` 或 `short_url` |
 | 自定义请求头 | `{"Authorization": "Bearer r2h_你的密钥"}` |
 
 ## 常见问题
 
-**图片链接 404？** 九成是该桶没开公共访问（CF 控制台 → 桶 → 设置 → 公共访问 → 允许访问）。
+**图片链接 404？** 三种可能按概率排查：① 桶没开公共访问/没绑域名（CF 控制台 → 桶 → 设置）；② 桶设了图片时效，图被自动过期清理删了（管理页桶列表「图片时效」列）；③ 账号被 CF 封禁，对象随号失效。
 
-**某账号被封了怎么办？** 巡检会自动停用它，新图自动进其他号；该号里已存图片随号失效——重要图建议分散存储并保留本地副本。
+**某账号被封了怎么办？** 巡检会自动停用它，新图自动进其他号；该号里已存图片随号失效——重要图建议分散存储并保留本地副本。这正是短链 `/b/{key}` 存在的意义：业务库存 `short_url`，迁移图片后链接自动恢复。
 
-**r2.dev 链接会不会限速？** CF 对 r2.dev 有非公开限流，日常看图够用；爆量场景给桶绑自定义域名（需域名托管在同一 CF 账号）。
+**R2 免费额度用超了会扣费吗？** 不会——r2hub 按桶计数：存储到 9.5G、月写 95 万次、月读 950 万次，任一超限该桶自动从轮询中剔除（管理页可见各桶「本月操作」计数），上传自动落到还有额度的桶。DeleteObject 在 R2 是免费的，图片过期清理不消耗配额。
+
+**上传返回的链接是 127.0.0.1？** 反代部署时设置环境变量 `PUBLIC_BASE=https://你的域名`，返回的 short_url/proxied_url 会用它拼接（见上方环境变量表）。
+
+**上传大文件慢？** 用 `/smart_upload`（≥1MB 自动改预签名直传，字节不经服务器，实测 8MB 快 3 倍）。
+
+**r2.dev 链接会不会限速？** CF 对 r2.dev 有非公开限流，日常看图够用；爆量场景给桶绑自定义域名（需域名托管在同一 CF 账号，控制台「自动开通」带 DNSHE 时会自动完成）。
 
 **忘记管理员密码？** 修改 `.env` 的 `ADMIN_TOKEN` 重启容器即可，密钥管理的 API 密钥不受影响。
 
@@ -189,13 +204,13 @@ push 到 `main` 分支 → GitHub Actions 自动：amd64 冒烟测试 → 多架
 
 ```
 r2hub/
-├── main.py            # FastAPI 全部路由（含 /api/buckets/provision 自动开通）
-├── s3util.py          # boto3 客户端缓存、选桶策略、签名
+├── main.py            # FastAPI 全部路由（含 /smart_upload 与 /api/buckets/provision 自动开通）
+├── s3util.py          # boto3 客户端缓存、选桶策略（配额感知轮询）、操作计数
 ├── cfprovision.py     # Cloudflare 控制面客户端 + 自动开通流程（建桶/绑域名/派生凭证）
 ├── dnshe.py           # DNSHE 免费域名 API 客户端（注册/NS 委托）
 ├── db.py              # SQLite / PostgreSQL 双后端
-├── static/index.html  # 中文管理控制台
-├── static/docs.html   # 公开 API 文档
+├── static/index.html  # 中文管理控制台（自动开通卡、确认弹窗、配额/时效展示）
+├── static/docs.html   # 公开 API 文档（含部署配置、三方式上传对比）
 ├── scripts/onboard.sh # 服务器端一键开通脚本（与接口等价）
 ├── full_test.py       # 46 项回归测试
 ├── stress_test.py     # 高并发压测脚本
