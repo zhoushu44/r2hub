@@ -80,6 +80,7 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
     <a href="#cf-setup"><span class="lbl">新号接入 6 步清单</span></a>
     <a href="#params"><span class="lbl">参数获取教程</span></a>
     <a href="#auth"><span class="lbl">鉴权方式</span></a>
+    <a href="#env"><span class="lbl">部署配置（环境变量）</span></a>
     <div class="cap">接口</div>
     <a href="#api"><span class="lbl">接口总览</span></a>
     <a href="#provision"><span class="lbl">自动开通（Global Key）</span></a>
@@ -147,6 +148,25 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <tr><td>API 密钥<br><code>r2h_xxx...</code></td><td>控制台 →「API 密钥」→ 新建（完整值只显示一次）</td><td>上传 / 预签名 / 确认，<b>推荐程序使用</b></td></tr>
 <tr><td>管理员 Token</td><td>部署时 <code>ADMIN_TOKEN</code> 环境变量</td><td>全部接口（含桶管理、巡检）</td></tr>
 </table>
+
+<h2 id="env">部署配置（环境变量）</h2>
+<table>
+<tr><th style="width:230px">变量</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>ADMIN_TOKEN</code></td><td>必填</td><td>管理员密码（网页登录 + 全部 API）</td></tr>
+<tr><td><code>PORT</code></td><td><code>8100</code></td><td>服务端口</td></tr>
+<tr><td><code>MAX_UPLOAD_MB</code></td><td><code>50</code></td><td>单文件上限（MB）</td></tr>
+<tr><td><code>MAX_BUCKET_GB</code></td><td><code>9.5</code></td><td>单桶存储阈值，超过自动跳过该桶（防超额扣费）</td></tr>
+<tr><td><code>MAX_CLASS_A_MONTH</code></td><td><code>950000</code></td><td>单桶月度写操作上限（R2 免费层 100 万/月，留 5% 余量），超限桶自动从轮询中剔除</td></tr>
+<tr><td><code>MAX_CLASS_B_MONTH</code></td><td><code>9500000</code></td><td>单桶月度读操作上限（免费层 1000 万/月）</td></tr>
+<tr><td><code>CHECK_INTERVAL_MIN</code></td><td><code>1440</code></td><td>全局巡检间隔（分钟）；每桶可用 <code>check_interval_min</code> 覆盖（0=跟随全局）。HeadBucket 消耗 Class B，默认每天一次</td></tr>
+<tr><td><code>PUBLIC_BASE</code></td><td>空</td><td><b>反代部署必配</b>：对外访问的基础地址（如 <code>https://r2hub.86969678.xyz</code>）。设置后上传返回的 <code>short_url</code>/<code>proxied_url</code> 用它拼接，程序拿到的链接公网直接可用；不设置则用请求的 Host（仅本机可用）</td></tr>
+<tr><td><code>SMART_THRESHOLD_MB</code></td><td><code>1</code></td><td><code>/smart_upload</code> 的直传阈值：≥ 此大小返回 <code>upload_url</code> 两步直传，&lt; 此大小服务器中转</td></tr>
+<tr><td><code>SMART_UPLOAD</code></td><td><code>1</code></td><td>设 <code>0</code> 关闭 smart_upload 自动分流（全部走中转）</td></tr>
+<tr><td><code>UNHEALTHY_FAILS</code></td><td><code>5</code></td><td>连续失败次数达到后标记异常优先跳过</td></tr>
+<tr><td><code>WORKERS</code></td><td><code>1</code></td><td>uvicorn 进程数；多进程建议配 PostgreSQL</td></tr>
+<tr><td><code>DATABASE_URL</code></td><td>空 = SQLite</td><td>PostgreSQL 连接串（多 worker 高并发）</td></tr>
+</table>
+<div class="note">📌 本站生产配置示例：<code>PUBLIC_BASE=https://r2hub.86969678.xyz</code>（nginx 反代 + HTTPS），所以下面响应示例里的链接都是这个域名。</div>
 
 <h2 id="api">接口总览</h2>
 <table>
@@ -238,14 +258,15 @@ acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|</code></pre>
 <p>响应：</p>
 <pre><code>{
   "id": 42,
-  "url": "https://pub-xxxx.r2.dev/images/20260825/18f3a1b2c3.jpg",
-  "short_url": "http://你的地址:8100/b/images/20260825/18f3a1b2c3.jpg",
-  "proxied_url": "http://你的地址:8100/f/account01/images/20260825/18f3a1b2c3.jpg",
+  "url": "https://img.acc01.de5.net/images/20260825/18f3a1b2c3.jpg",
+  "short_url": "https://r2hub.86969678.xyz/b/images/20260825/18f3a1b2c3.jpg",
+  "proxied_url": "https://r2hub.86969678.xyz/f/account01/images/20260825/18f3a1b2c3.jpg",
   "bucket": "account01",
   "key": "images/20260825/18f3a1b2c3.jpg",
   "size": 102400,
   "filename": "cat.jpg"
 }</code></pre>
+<div class="note">💡 链接域名由 <code>PUBLIC_BASE</code>（short_url/proxied_url）和桶的 <code>public_base_url</code>（url）决定。未配置反代时默认用请求的 Host（形如 <code>http://127.0.0.1:8100</code>，仅本机可用）。</div>
 <div class="note">💡 不指定桶时自动在所有启用且未满的桶之间<b>轮询分发</b>；某号临时故障自动换下一个重试。也可 <code>?bucket=acc01</code> 强制指定。</div>
 
 <h2 id="presign">方式二：预签名直传（推荐，省 VPS 流量）</h2>
@@ -307,10 +328,11 @@ print(p["url"])         # 最终直链</code></pre>
 <h2 id="links">图片链接说明</h2>
 <table>
 <tr><th>字段</th><th>形式</th><th>适用</th></tr>
-<tr><td>short_url</td><td>/b/{key}，302 跳转</td><td><b>对外分享首选</b>：统一域名、隐藏真实桶、带浏览器缓存</td></tr>
-<tr><td>url</td><td>桶的公开域名直链</td><td>已知并信任该桶时少一跳</td></tr>
-<tr><td>proxied_url</td><td>/f/{桶}/{key}</td><td>桶未绑定公开域名时的代理通道</td></tr>
+<tr><td>short_url</td><td><code>{PUBLIC_BASE}/b/{key}</code>，302 跳转</td><td><b>对外分享首选</b>：统一域名、隐藏真实桶、<b>桶迁移/换号后链接不死</b></td></tr>
+<tr><td>url</td><td>桶的公开域名直链</td><td>已知并信任该桶时少一跳（CF 边缘直接出图）</td></tr>
+<tr><td>proxied_url</td><td><code>{PUBLIC_BASE}/f/{桶}/{key}</code></td><td>桶未绑定公开域名时的代理通道</td></tr>
 </table>
+<div class="note">🔁 短链为什么永久：<code>/b/{key}</code> 由 r2hub 数据库实时解析到「key 当前所在的桶」，桶换了/账号封了只要图片还在平台内，短链 302 的目标自动跟着变。把 <code>short_url</code> 存进业务库，比存 <code>url</code> 更抗账号风险。</div>
 
 <h2 id="errors">错误码</h2>
 <table>
