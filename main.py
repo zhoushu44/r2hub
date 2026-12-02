@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from db import db, init_db, insert_returning_id
-from s3util import bucket_stats, direct_url, gen_key, get_candidates, head_bucket, make_client, op_counts_all, op_incr
+from s3util import bucket_stats, direct_url, gen_key, get_candidates, head_bucket, make_client, op_counts_all, op_incr, op_incr_conn
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 if not ADMIN_TOKEN:
@@ -587,7 +587,7 @@ def _do_upload_sync(
             key = gen_key(filename, content_type)
             try:
                 make_client(cand).put_object(Bucket=cand["bucket"], Key=key, Body=data, ContentType=content_type)
-                op_incr(cand["id"], "class_a")  # PutObject = Class A
+                op_incr_conn(conn, cand["id"], "class_a")  # PutObject = Class A (same txn, no cross-connection)
             except Exception as e:
                 conn.execute("UPDATE buckets SET failed_count=failed_count+1 WHERE id=?", (cand["id"],))
                 last_err = f"{cand['label']}: {str(e)[:200]}"

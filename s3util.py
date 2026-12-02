@@ -16,8 +16,6 @@ from db import db, get_meta, set_meta
 MAX_CLASS_A_MONTH = int(os.environ.get("MAX_CLASS_A_MONTH", "950000"))
 MAX_CLASS_B_MONTH = int(os.environ.get("MAX_CLASS_B_MONTH", "9500000"))
 
-_ctr_lock = threading.Lock()
-
 
 def _month() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
@@ -38,24 +36,34 @@ def op_over_limit(bucket_id: int, cls: str) -> bool:
     return op_count(bucket_id, cls) >= limit
 
 
-def op_incr(bucket_id: int, cls: str, n: int = 1):
-    """Atomically bump the monthly counter (UPSERT)."""
+def op_incr_conn(conn, bucket_id: int, cls: str, n: int = 1):
+    """UPSERT via the CALLER's connection/transaction — same-connection writes never
+    cross-lock. Use this inside with db() blocks."""
     m = _month()
     col = cls if cls in ("class_a", "class_b") else "class_a"
-    with _ctr_lock:
-        with db() as conn:
-            conn.execute(
-                f"INSERT INTO op_counters(bucket_id,month,{col}) VALUES(?,?,?) "
-                f"ON CONFLICT(bucket_id,month) DO UPDATE SET {col}={col}+excluded.{col}",
-                (bucket_id, m, n),
-            )
+    conn.execute(
+        f"INSERT INTO op_counters(bucket_id,month,{col}) VALUES(?,?,?) "
+        f"ON CONFLICT(bucket_id,month) DO UPDATE SET {col}={col}+excluded.{col}",
+        (bucket_id, m, n),
+    )
+
+
+def op_incr(bucket_id: int, cls: str, n: int = 1):
+    """Own-connection variant for use OUTSIDE any db() transaction."""
+    with db() as conn:
+        op_incr_conn(conn, bucket_id, cls, n)
+
+
+def op_counts_all_conn(conn) -> dict:
+    """Read counters via the CALLER's connection — never open a second connection while
+    the caller may hold a write transaction (that cross-connection wait deadlocked uploads)."""
+    rows = conn.execute("SELECT bucket_id, class_a, class_b FROM op_counters WHERE month=?", (_month(),)).fetchall()
+    return {r["bucket_id"]: {"class_a": r["class_a"], "class_b": r["class_b"]} for r in rows}
 
 
 def op_counts_all() -> dict:
-    """All current-month counters keyed by bucket_id."""
     with db() as conn:
-        rows = conn.execute("SELECT bucket_id, class_a, class_b FROM op_counters WHERE month=?", (_month(),)).fetchall()
-        return {r["bucket_id"]: {"class_a": r["class_a"], "class_b": r["class_b"]} for r in rows}
+        return op_counts_all_conn(conn)
 
 _client_cache = {}
 _cache_lock = threading.Lock()
@@ -165,8 +173,8 @@ def get_candidates(conn, explicit: Optional[str] = None):
         if not matched:
             raise RuntimeError(f"桶 {explicit} 不存在或未启用")
         return matched
-    # month-keyed op counters for quota skip
-    counters = op_counts_all()
+    # month-keyed op counters for quota skip (same connection — see op_counts_all_conn)
+    counters = op_counts_all_conn(conn)
     n = len(rows)
 
     def usable(r) -> bool:
