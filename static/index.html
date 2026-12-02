@@ -180,7 +180,7 @@ tbody tr:hover td{background:#f8f9fb}
       </div>
     </div>
     <table>
-      <thead><tr><th>名称</th><th>账号尾号</th><th>桶名</th><th>公开域名</th><th>图片时效</th><th>平台文件</th><th>巡检</th><th>状态</th><th>操作</th></tr></thead>
+      <thead><tr><th>名称</th><th>账号尾号</th><th>桶名</th><th>公开域名</th><th>图片时效</th><th>平台文件</th><th>本月操作(写/读)</th><th>巡检</th><th>状态</th><th>操作</th></tr></thead>
       <tbody id="bucketRows"></tbody>
     </table>
     <div id="connResults" class="hidden" style="margin-top:10px;font-size:12.5px"></div>
@@ -413,6 +413,7 @@ async function loadBuckets() {
       <td>${b.public_base_url ? '<a href="' + esc(b.public_base_url) + '" target="_blank">' + esc(b.public_base_url.replace(/^https?:\/\//, '')) + '</a>' : '<span class="muted">走代理 /f/</span>'}</td>
       <td>${b.expire_days ? '<span class="badge warn">' + b.expire_days + ' 天</span>' : '<span class="muted">永久</span>'}</td>
       <td>${b.platform_count} 个 · ${fmtSize(b.platform_bytes)}${b.failed_count >= 5 ? ' <span class="badge warn">异常</span>' : ''}</td>
+      <td class="muted" style="font-size:11.5px">写 ${(b.ops_month?.class_a || 0).toLocaleString()} / 读 ${(b.ops_month?.class_b || 0).toLocaleString()}</td>
       <td class="muted" style="font-size:11.5px">${b.check_interval_min ? '每 ' + b.check_interval_min + ' 分' : '全局'}<br>${ok === null ? '未检查' : (ok ? '<span class="okc">✓</span> ' : '<span class="err">✗</span> ') + esc((b.last_checked || '').slice(5, 16))}${b.last_status && !ok ? '<br>' + esc(b.last_status.slice(0, 36)) : ''}</td>
       <td><span class="badge ${b.enabled ? 'on' : 'off'}">${b.enabled ? '启用' : '停用'}</span></td>
       <td class="toolbar">
@@ -421,7 +422,7 @@ async function loadBuckets() {
         <button class="ghost sm" onclick='editBucket(${JSON.stringify(JSON.stringify(b))})'>编辑</button>
         <button class="ghost sm" onclick="delBucket(${b.id})">删除</button>
       </td></tr>`;
-    }).join('') || '<tr><td colspan="9" class="muted" style="text-align:center;padding:22px">还没有桶，先在下方添加第一个 R2 账号的桶</td></tr>';
+    }).join('') || '<tr><td colspan="10" class="muted" style="text-align:center;padding:22px">还没有桶，先在下方添加第一个 R2 账号的桶</td></tr>';
   } catch (e) { toast(e.message, true); }
 }
 

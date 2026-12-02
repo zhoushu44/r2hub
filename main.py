@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from db import db, init_db, insert_returning_id
-from s3util import bucket_stats, direct_url, gen_key, get_candidates, head_bucket, make_client
+from s3util import bucket_stats, direct_url, gen_key, get_candidates, head_bucket, make_client, op_counts_all, op_incr
 
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 if not ADMIN_TOKEN:
@@ -22,7 +22,7 @@ if not ADMIN_TOKEN:
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "50"))
 MAX_BUCKET_GB = float(os.environ.get("MAX_BUCKET_GB", "9.5"))
 UNHEALTHY_FAILS = int(os.environ.get("UNHEALTHY_FAILS", "5"))
-CHECK_INTERVAL_MIN = int(os.environ.get("CHECK_INTERVAL_MIN", "60"))
+CHECK_INTERVAL_MIN = int(os.environ.get("CHECK_INTERVAL_MIN", "1440"))  # default daily: HeadBucket costs Class B quota
 LINK_MODE = os.environ.get("LINK_MODE", "redirect").lower()
 THREADPOOL_TOKENS = int(os.environ.get("THREADPOOL_TOKENS", "100"))
 
@@ -205,6 +205,7 @@ def _check_all_sync(only_due: bool = False) -> list:
                 except ValueError:
                     pass
         result = head_bucket(row)
+        op_incr(row["id"], "class_b")  # HeadBucket = Class B
         with db() as conn:
             _persist_test(conn, row["id"], result)
             if not result["ok"]:
@@ -335,6 +336,7 @@ async def scheduled_expiry_cleanup():
 
 @app.get("/api/buckets")
 def list_buckets(_=Depends(auth)):
+    ops = op_counts_all()
     with db() as conn:
         rows = conn.execute(
             """SELECT b.*, COALESCE((SELECT SUM(size) FROM images WHERE bucket_id=b.id),0) AS used
@@ -363,6 +365,7 @@ def list_buckets(_=Depends(auth)):
             "last_status": r["last_status"],
             "check_interval_min": r["check_interval_min"] or 0,
             "expire_days": r["expire_days"] or 0,
+            "ops_month": ops.get(r["id"], {"class_a": 0, "class_b": 0}),
             "platform_count": counts.get(r["id"], {}).get("count", 0),
             "platform_bytes": r["used"],
         }
@@ -584,6 +587,7 @@ def _do_upload_sync(
             key = gen_key(filename, content_type)
             try:
                 make_client(cand).put_object(Bucket=cand["bucket"], Key=key, Body=data, ContentType=content_type)
+                op_incr(cand["id"], "class_a")  # PutObject = Class A
             except Exception as e:
                 conn.execute("UPDATE buckets SET failed_count=failed_count+1 WHERE id=?", (cand["id"],))
                 last_err = f"{cand['label']}: {str(e)[:200]}"
@@ -756,6 +760,7 @@ def short_link(key: str):
         b = conn.execute("SELECT * FROM buckets WHERE id=?", (row["bid"],)).fetchone()
     try:
         obj = make_client(b).get_object(Bucket=b["bucket"], Key=row["ikey"])
+        op_incr(b["id"], "class_b")  # GetObject = Class B (edge cache MISS only reaches here)
     except Exception:
         raise HTTPException(404, "对象不存在或不可访问")
     ct = obj.get("ContentType") or mimetypes.guess_type(key)[0] or "application/octet-stream"
@@ -777,6 +782,7 @@ def fetch(label: str, key: str):
         raise HTTPException(404, "桶不存在")
     try:
         obj = make_client(row).get_object(Bucket=row["bucket"], Key=key)
+        op_incr(row["id"], "class_b")  # GetObject = Class B
     except Exception:
         raise HTTPException(404, "对象不存在或不可访问")
     ct = obj.get("ContentType") or mimetypes.guess_type(key)[0] or "application/octet-stream"

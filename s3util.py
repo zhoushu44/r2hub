@@ -1,7 +1,9 @@
+import os
 import re
-import time
 import secrets
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Optional
 
 import boto3
@@ -9,6 +11,51 @@ from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
 from db import db, get_meta, set_meta
+
+# ---- operation quota (R2 free tier: Class A 1M/mo, Class B 10M/mo per account) ----
+MAX_CLASS_A_MONTH = int(os.environ.get("MAX_CLASS_A_MONTH", "950000"))
+MAX_CLASS_B_MONTH = int(os.environ.get("MAX_CLASS_B_MONTH", "9500000"))
+
+_ctr_lock = threading.Lock()
+
+
+def _month() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def op_count(bucket_id: int, cls: str) -> int:
+    """Current month's counter for a bucket (0 if absent)."""
+    with db() as conn:
+        row = conn.execute(
+            f"SELECT {cls} n FROM op_counters WHERE bucket_id=? AND month=?",
+            (bucket_id, _month()),
+        ).fetchone()
+        return row["n"] if row else 0
+
+
+def op_over_limit(bucket_id: int, cls: str) -> bool:
+    limit = MAX_CLASS_A_MONTH if cls == "class_a" else MAX_CLASS_B_MONTH
+    return op_count(bucket_id, cls) >= limit
+
+
+def op_incr(bucket_id: int, cls: str, n: int = 1):
+    """Atomically bump the monthly counter (UPSERT)."""
+    m = _month()
+    col = cls if cls in ("class_a", "class_b") else "class_a"
+    with _ctr_lock:
+        with db() as conn:
+            conn.execute(
+                f"INSERT INTO op_counters(bucket_id,month,{col}) VALUES(?,?,?) "
+                f"ON CONFLICT(bucket_id,month) DO UPDATE SET {col}={col}+excluded.{col}",
+                (bucket_id, m, n),
+            )
+
+
+def op_counts_all() -> dict:
+    """All current-month counters keyed by bucket_id."""
+    with db() as conn:
+        rows = conn.execute("SELECT bucket_id, class_a, class_b FROM op_counters WHERE month=?", (_month(),)).fetchall()
+        return {r["bucket_id"]: {"class_a": r["class_a"], "class_b": r["class_b"]} for r in rows}
 
 _client_cache = {}
 _cache_lock = threading.Lock()
@@ -105,6 +152,8 @@ def gen_key(filename: str, content_type: str) -> str:
 
 
 def get_candidates(conn, explicit: Optional[str] = None):
+    """Bucket rotation. Auto mode skips over-quota (class A/B) and over-capacity buckets;
+    explicit mode returns the requested bucket regardless (operator's call)."""
     rows = conn.execute(
         """SELECT b.*, COALESCE((SELECT SUM(size) FROM images WHERE bucket_id=b.id),0) AS used
            FROM buckets b WHERE b.enabled=1 ORDER BY b.failed_count, b.id"""
@@ -116,6 +165,22 @@ def get_candidates(conn, explicit: Optional[str] = None):
         if not matched:
             raise RuntimeError(f"桶 {explicit} 不存在或未启用")
         return matched
+    # month-keyed op counters for quota skip
+    counters = op_counts_all()
+    n = len(rows)
+
+    def usable(r) -> bool:
+        c = counters.get(r["id"], {})
+        if c.get("class_a", 0) >= MAX_CLASS_A_MONTH:
+            return False
+        if c.get("class_b", 0) >= MAX_CLASS_B_MONTH:
+            return False
+        return True
+
+    if not any(usable(r) for r in rows):
+        raise RuntimeError(
+            f"所有桶本月操作次数已达配额上限（Class A {MAX_CLASS_A_MONTH}/月、Class B {MAX_CLASS_B_MONTH}/月，可在环境变量调整）"
+        )
     row = conn.execute(
         "UPDATE meta SET v=CAST(v AS INTEGER)+1 WHERE k='rr' RETURNING v"
     ).fetchone()
@@ -124,8 +189,9 @@ def get_candidates(conn, explicit: Optional[str] = None):
         start = 0
     else:
         start = int(row["v"] if isinstance(row, dict) else row[0])
-    n = len(rows)
-    return [rows[(start + i) % n] for i in range(n)]
+    # rotation order, but only over usable buckets
+    ordered = [rows[(start + i) % n] for i in range(n)]
+    return [r for r in ordered if usable(r)]
 
 
 def direct_url(b, key: str, base_url: str) -> str:
