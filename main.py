@@ -25,6 +25,9 @@ UNHEALTHY_FAILS = int(os.environ.get("UNHEALTHY_FAILS", "5"))
 CHECK_INTERVAL_MIN = int(os.environ.get("CHECK_INTERVAL_MIN", "1440"))  # default daily: HeadBucket costs Class B quota
 LINK_MODE = os.environ.get("LINK_MODE", "redirect").lower()
 THREADPOOL_TOKENS = int(os.environ.get("THREADPOOL_TOKENS", "100"))
+# Public entry used when building short_url/proxied_url. When set (e.g. behind nginx),
+# overrides the Host the request arrived with, so returned links work from anywhere.
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").strip().rstrip("/")
 
 app = FastAPI(title="R2 Hub", docs_url=None, redoc_url=None)
 log = logging.getLogger("uvicorn.error")
@@ -555,7 +558,7 @@ async def upload(
     if not data:
         raise HTTPException(400, "空文件")
     content_type = file.content_type or mimetypes.guess_type(file.filename or "")[0] or "application/octet-stream"
-    base = str(request.base_url).rstrip("/")
+    base = PUBLIC_BASE or str(request.base_url).rstrip("/")
     return await asyncio.to_thread(
         _do_upload_sync, data, os.path.basename(file.filename or ""), content_type, base, bucket
     )
@@ -585,7 +588,7 @@ async def smart_upload(
         raise HTTPException(400, "空文件（原始字节作为请求体，非 multipart）")
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"文件超过 {MAX_UPLOAD_MB}MB 限制")
-    base = str(request.base_url).rstrip("/")
+    base = PUBLIC_BASE or str(request.base_url).rstrip("/")
     ctype = request.headers.get("Content-Type", "")
     if not ctype or ctype.startswith("multipart/") or ctype == "application/x-www-form-urlencoded":
         ctype = content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -726,7 +729,7 @@ class PresignIn(BaseModel):
 def presign(p: PresignIn, request: Request, _=Depends(auth_upload)):
     if p.size > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"文件超过 {MAX_UPLOAD_MB}MB 限制")
-    base = str(request.base_url).rstrip("/")
+    base = PUBLIC_BASE or str(request.base_url).rstrip("/")
     content_type = p.content_type or mimetypes.guess_type(p.filename)[0] or ""
     return _presign_core(p.filename, p.size, content_type, p.bucket, base)
 
