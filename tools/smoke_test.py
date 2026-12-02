@@ -45,7 +45,7 @@ check("a2 interval=5, pub set", r.json()[1]["check_interval_min"] == 5 and r.jso
 r = c.put(f"/api/buckets/{bid}", json={"label": "a1", "account_id": "", "access_key_id": "", "secret_access_key": "", "bucket": "b1", "endpoint": "", "public_base_url": "https://pub/", "path_style": True, "enabled": True, "check_interval_min": 30}, headers=H)
 check("update 200", r.status_code == 200, r.text)
 b = c.get("/api/buckets", headers=H).json()[0]
-check("update kept AK, set pub+interval", b["access_key_id_masked"] == "*ak" or b["access_key_id_masked"].endswith("ak"), b)
+check("update kept AK, set pub+interval", b["access_key_id_masked"] == "*7890", b)
 check("update interval=30 pub=https://pub", b["check_interval_min"] == 30 and b["public_base_url"] == "https://pub", b)
 
 # images default page size 50
@@ -61,6 +61,48 @@ check("provision rejects duplicate label (409)", r.status_code == 409, r.text)
 # auth still enforced
 r = c.post("/api/buckets/provision", json={"label": "z", "cf_email": "a@b", "cf_global_key": "k"})
 check("provision without token -> 401", r.status_code == 401, r.text)
+
+# ---- expire_days feature ----
+r = c.put("/api/buckets/expire_all", json={"expire_days": 7}, headers=H)
+check("expire_all -> updated 2", r.status_code == 200 and r.json()["updated"] == 2, r.text)
+b = c.get("/api/buckets", headers=H).json()
+check("all buckets expire_days=7", all(x["expire_days"] == 7 for x in b), [x["expire_days"] for x in b])
+r = c.put("/api/buckets/expire_all", json={"expire_days": 0}, headers=H)
+check("expire_all back to 0", r.status_code == 200 and r.json()["expire_days"] == 0, r.text)
+r = c.put("/api/buckets/expire_all", json={"expire_days": 99999}, headers=H)
+check("expire_all rejects >3650 (400)", r.status_code == 400, r.text)
+
+# per-bucket expire via update
+r = c.put(f"/api/buckets/{bid}", json={"label": "a1", "account_id": "", "access_key_id": "", "secret_access_key": "", "bucket": "b1", "endpoint": "", "public_base_url": "https://pub/", "path_style": True, "enabled": True, "check_interval_min": 30, "expire_days": 3}, headers=H)
+check("update expire_days=3", r.status_code == 200, r.text)
+b = c.get("/api/buckets", headers=H).json()[0]
+check("bucket shows expire_days=3", b["expire_days"] == 3, b)
+
+# cleanup logic: old image with fake creds -> delete fails -> stays (error path), new image -> kept
+import datetime
+with main.db() as conn:
+    conn.execute("INSERT INTO images(bucket_id,key,filename,size,content_type,created_at) VALUES(?,?,?,?,?,?)",
+                 (bid, "images/old/x.png", "x.png", 10, "image/png", (datetime.datetime.now() - datetime.timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")))
+    conn.execute("INSERT INTO images(bucket_id,key,filename,size,content_type,created_at) VALUES(?,?,?,?,?,?)",
+                 (bid, "images/new/y.png", "y.png", 10, "image/png", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+rep = main._cleanup_expired_sync()
+check("cleanup returns list", isinstance(rep, list), rep)
+with main.db() as conn:
+    left = [r["key"] for r in conn.execute("SELECT key FROM images WHERE bucket_id=?", (bid,)).fetchall()]
+check("images kept when remote delete fails (no data loss)", len(left) == 2, left)
+
+# now simulate success path: monkeypatch make_client used by cleanup
+class FakeDel:
+    def delete_object(self, **kw): return {}
+class FakeCli:
+    def __init__(self, *a, **k): pass
+    def delete_object(self, **kw): return FakeDel()
+main.make_client = lambda b: FakeCli()
+rep = main._cleanup_expired_sync()
+check("cleanup deleted exactly the expired one", len(rep) == 1 and rep[0]["key"] == "images/old/x.png", rep)
+with main.db() as conn:
+    left = [r["key"] for r in conn.execute("SELECT key FROM images WHERE bucket_id=?", (bid,)).fetchall()]
+check("fresh image survived cleanup", left == ["images/new/y.png"], left)
 
 print("DONE")
 

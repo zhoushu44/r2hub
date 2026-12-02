@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import logging
 import mimetypes
 import os
 import secrets
@@ -26,6 +27,7 @@ LINK_MODE = os.environ.get("LINK_MODE", "redirect").lower()
 THREADPOOL_TOKENS = int(os.environ.get("THREADPOOL_TOKENS", "100"))
 
 app = FastAPI(title="R2 Hub", docs_url=None, redoc_url=None)
+log = logging.getLogger("uvicorn.error")
 init_db()
 
 
@@ -76,6 +78,7 @@ class BucketIn(BaseModel):
     path_style: bool = True
     enabled: bool = True
     check_interval_min: int = 0  # 0 = follow global CHECK_INTERVAL_MIN
+    expire_days: int = 0  # 0 = keep forever; N = auto-delete images older than N days
 
 
 class BulkIn(BaseModel):
@@ -225,6 +228,70 @@ async def check_all(_=Depends(auth)):
     return await _check_all_async()
 
 
+class ExpireAllIn(BaseModel):
+    expire_days: int  # 0 = 永久
+
+
+@app.put("/api/buckets/expire_all")
+def expire_all(p: ExpireAllIn, _=Depends(auth)):
+    """一键把所有桶的过期天数设为同一个值（桶列表头部的下拉）。"""
+    if p.expire_days < 0 or p.expire_days > 3650:
+        raise HTTPException(400, "expire_days 取值 0（永久）~ 3650")
+    with db() as conn:
+        n = conn.execute("SELECT COUNT(*) n FROM buckets").fetchone()["n"]
+        conn.execute("UPDATE buckets SET expire_days=?", (p.expire_days,))
+    return {"ok": True, "updated": n, "expire_days": p.expire_days}
+
+
+def _cleanup_expired_sync() -> list:
+    """Delete expired images (per-bucket expire_days) from R2 and the DB. Returns report rows."""
+    from datetime import datetime, timedelta
+
+    report = []
+    now = datetime.now()
+    with db() as conn:
+        buckets = {b["id"]: b for b in conn.execute("SELECT * FROM buckets").fetchall()}
+        expired = conn.execute("SELECT * FROM images").fetchall()
+    deleted = 0
+    errors = []
+    for img in expired:
+        b = buckets.get(img["bucket_id"])
+        if not b:
+            continue
+        days = int(b["expire_days"] or 0)
+        if days <= 0:
+            continue
+        try:
+            created = datetime.strptime(img["created_at"], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if now - created < timedelta(days=days):
+            continue
+        try:
+            make_client(b).delete_object(Bucket=b["bucket"], Key=img["key"])
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{img['key']}: {str(e)[:120]}")
+            continue
+        with db() as conn:
+            conn.execute("DELETE FROM images WHERE id=?", (img["id"],))
+        deleted += 1
+        report.append({"bucket": b["label"], "key": img["key"], "age_days": (now - created).days})
+    if errors:
+        log.warning(f"[cleanup] {len(errors)} delete errors: {errors[:3]}")
+    log.info(f"[cleanup] deleted {deleted} expired images")
+    return report
+
+
+async def _cleanup_expired_async():
+    return await asyncio.to_thread(_cleanup_expired_sync)
+
+
+@app.post("/api/buckets/cleanup_expired")
+async def cleanup_expired(_=Depends(auth)):
+    """手动触发一次过期清理（也每小时自动跑）。"""
+    return await _cleanup_expired_async()
+
+
 @app.on_event("startup")
 async def tune_threadpool():
     try:
@@ -248,6 +315,20 @@ async def scheduled_health_check():
                 await _check_all_async(only_due=True)
             except Exception:
                 pass
+
+    asyncio.create_task(runner())
+
+
+@app.on_event("startup")
+async def scheduled_expiry_cleanup():
+    async def runner():
+        # hourly sweep; per-bucket expire_days decides what actually gets deleted
+        while True:
+            try:
+                await _cleanup_expired_async()
+            except Exception:
+                pass
+            await asyncio.sleep(3600)
 
     asyncio.create_task(runner())
 
@@ -281,6 +362,7 @@ def list_buckets(_=Depends(auth)):
             "last_checked": r["last_checked"],
             "last_status": r["last_status"],
             "check_interval_min": r["check_interval_min"] or 0,
+            "expire_days": r["expire_days"] or 0,
             "platform_count": counts.get(r["id"], {}).get("count", 0),
             "platform_bytes": r["used"],
         }
@@ -300,6 +382,7 @@ def _bucket_values(b: BucketIn) -> tuple:
         1 if b.path_style else 0,
         1 if b.enabled else 0,
         int(b.check_interval_min or 0),
+        int(b.expire_days or 0),
     )
 
 
@@ -315,8 +398,8 @@ def add_bucket(b: BucketIn, _=Depends(auth)):
         bid = insert_returning_id(
             conn,
             """INSERT INTO buckets(label,account_id,access_key_id,secret_access_key,bucket,
-               endpoint,public_base_url,path_style,enabled,check_interval_min)
-               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+               endpoint,public_base_url,path_style,enabled,check_interval_min,expire_days)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             _bucket_values(b),
         )
     return {"id": bid}
@@ -337,8 +420,8 @@ def bulk_add(payload: BulkIn, _=Depends(auth)):
                 continue
             conn.execute(
                 """INSERT INTO buckets(label,account_id,access_key_id,secret_access_key,bucket,
-                   endpoint,public_base_url,path_style,enabled,check_interval_min)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   endpoint,public_base_url,path_style,enabled,check_interval_min,expire_days)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 _bucket_values(b),
             )
             added.append(b.label)
@@ -356,7 +439,7 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
             raise HTTPException(409, f"名称 {b.label} 已存在")
         conn.execute(
             """UPDATE buckets SET label=?, account_id=?, access_key_id=?, secret_access_key=?,
-               bucket=?, endpoint=?, public_base_url=?, path_style=?, enabled=?, check_interval_min=? WHERE id=?""",
+               bucket=?, endpoint=?, public_base_url=?, path_style=?, enabled=?, check_interval_min=?, expire_days=? WHERE id=?""",
             (
                 b.label.strip(),
                 b.account_id.strip() or row["account_id"],
@@ -368,6 +451,7 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
                 1 if b.path_style else 0,
                 1 if b.enabled else 0,
                 int(b.check_interval_min or 0),
+                int(b.expire_days or 0),
                 bid,
             ),
         )

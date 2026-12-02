@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS buckets (
     last_checked TEXT NOT NULL DEFAULT '',
     last_status TEXT NOT NULL DEFAULT '',
     check_interval_min INTEGER NOT NULL DEFAULT 0,
+    expire_days INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS images (
@@ -156,6 +157,7 @@ PG_SCHEMA = [
         last_checked TEXT NOT NULL DEFAULT '',
         last_status TEXT NOT NULL DEFAULT '',
         check_interval_min INTEGER NOT NULL DEFAULT 0,
+        expire_days INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT (now()::text)
     )""",
     """CREATE TABLE IF NOT EXISTS images (
@@ -224,6 +226,8 @@ def init_db():
             conn.execute("ALTER TABLE buckets ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
         if "check_interval_min" not in cols:
             conn.execute("ALTER TABLE buckets ADD COLUMN check_interval_min INTEGER NOT NULL DEFAULT 0")
+        if "expire_days" not in cols:
+            conn.execute("ALTER TABLE buckets ADD COLUMN expire_days INTEGER NOT NULL DEFAULT 0")
         conn.commit()
     finally:
         conn.close()
