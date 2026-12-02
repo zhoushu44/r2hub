@@ -117,6 +117,18 @@ requests.put(p["upload_url"], data=img, headers={"Content-Type": "image/png"})
 print(p["short_url"])   # 永久短链
 ```
 
+### 方式三：统一入口 /smart_upload（最省心）
+
+```python
+# 程序只管发原始字节：小文件（<1MB）服务器中转一次搞定；
+# 大文件自动返回 upload_url，第二步字节直飞 R2（比中转快 3 倍）。
+p = requests.post(f"{BASE}/smart_upload?filename=big.png&content_type=image/png",
+                  headers=H, data=img).json()
+if "upload_url" in p:                      # 大文件：跟随第二步
+    requests.put(p["upload_url"], data=img, headers={"Content-Type": "image/png"})
+print(p["short_url"])                      # 两种模式返回结构一致
+```
+
 ### 响应字段说明
 
 | 字段 | 说明 |

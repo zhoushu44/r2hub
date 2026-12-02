@@ -86,6 +86,7 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
     <a href="#expiry"><span class="lbl">图片自动过期</span></a>
     <a href="#upload"><span class="lbl">直接上传</span></a>
     <a href="#presign"><span class="lbl">预签名直传</span></a>
+    <a href="#smart-upload"><span class="lbl">统一上传入口</span></a>
     <a href="#links"><span class="lbl">图片链接说明</span></a>
     <a href="#errors"><span class="lbl">错误码</span></a>
     <div class="cap">工具</div>
@@ -151,8 +152,9 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <table>
 <tr><th style="width:200px">接口</th><th>鉴权</th><th>说明</th></tr>
 <tr><td><span class="method get">GET</span><code>/health</code></td><td><span class="tag pub">公开</span></td><td>健康检查</td></tr>
-<tr><td><span class="method post">POST</span><code>/upload</code></td><td><span class="tag auth">API Key</span></td><td>multipart 上传单张图片</td></tr>
-<tr><td><span class="method post">POST</span><code>/api/presign</code></td><td><span class="tag auth">API Key</span></td><td>获取预签名直传地址（推荐）</td></tr>
+<tr><td><span class="method post">POST</span><code>/upload</code></td><td><span class="tag auth">API Key</span></td><td>multipart 上传单张图片（经服务器中转）</td></tr>
+<tr><td><span class="method post">POST</span><code>/smart_upload</code></td><td><span class="tag auth">API Key</span></td><td><b>统一入口（推荐）</b>：小文件自动中转、大文件自动改走直传</td></tr>
+<tr><td><span class="method post">POST</span><code>/api/presign</code></td><td><span class="tag auth">API Key</span></td><td>获取预签名直传地址</td></tr>
 <tr><td><span class="method put">PUT</span><code>{upload_url}</code></td><td>签名自带</td><td>直传字节到 Cloudflare</td></tr>
 <tr><td><span class="method post">POST</span><code>/api/presign/confirm</code></td><td><span class="tag auth">API Key</span></td><td>可选：回报真实大小</td></tr>
 <tr><td><span class="method get">GET</span><code>/b/{key}</code></td><td><span class="tag pub">公开</span></td><td>统一短链，302 跳转或代理输出</td></tr>
@@ -272,6 +274,35 @@ print(p["url"])         # 最终直链</code></pre>
 <tr><td>bucket</td><td>否</td><td>强制指定桶 label；不传走轮询</td></tr>
 </table>
 <div class="note">⚠️ 签名 URL 有效期 900 秒，只能对返回的 key 做一次 PUT。<code>confirm</code> 可选：<code>POST /api/presign/confirm {"key":"...","size":12345}</code></div>
+
+<h2 id="smart-upload">统一上传入口 /smart_upload（推荐）</h2>
+<p>一个接口覆盖两种上传方式，<b>程序只管发字节</b>，路径由服务端按大小自动选择：</p>
+<table>
+<tr><th>文件大小</th><th>自动行为</th><th>速度实测（服务器→R2）</th></tr>
+<tr><td>&lt; 1MB（SMART_THRESHOLD_MB）</td><td>服务器中转，<b>一次请求</b>直接返回 JSON</td><td>~700ms</td></tr>
+<tr><td>≥ 1MB</td><td>返回 JSON 带 <code>upload_url</code>，<b>第二步 PUT 字节直飞 R2</b>（不经服务器）</td><td>1.5s/8MB（对比中转 4.5s，<b>快 3 倍</b>）</td></tr>
+</table>
+<p>请求体是<b>原始字节</b>（非 multipart），元数据走 query 参数：</p>
+<pre><code>curl -X POST "http://你的地址:8100/smart_upload?filename=big.png&amp;content_type=image/png" \
+  -H "Authorization: Bearer r2h_你的密钥" \
+  --data-binary @big.png
+
+# 返回（≥1MB 时）：
+# {
+#   "id": 305, "upload_url": "https://...r2.cloudflarestorage.com/...",
+#   "url": "https://img.xxx.de5.net/images/...", "short_url": "http://.../b/images/...",
+#   "bucket": "acc01", "key": "images/..."
+# }
+# 把原始字节 PUT 到 upload_url（Content-Type 与请求参数一致），即完成上传。</code></pre>
+<table>
+<tr><th style="width:190px">参数（query）</th><th>说明</th></tr>
+<tr><td>filename</td><td>原始文件名，决定扩展名</td></tr>
+<tr><td>content_type</td><td>如 image/png；请求体未带 Content-Type 时必须传</td></tr>
+<tr><td>bucket</td><td>强制指定桶 label；不传走轮询（超限桶自动跳过）</td></tr>
+<tr><td>mode</td><td><code>auto</code>（默认，按大小）/ <code>direct</code>（强制直传）/ <code>proxy</code>（强制中转）</td></tr>
+<tr><td>redirect=1</td><td>大文件时改返回 <b>307</b> + Location=签名地址（HTTP 原生模式，requests/httpx/curl -L 自动跟随；带 X-R2Hub-Key/Short-Url/Url 响应头）</td></tr>
+</table>
+<div class="note">💡 Python requests 一行跟随 307：<code>requests.post(url, data=img, allow_redirects=True)</code>——重发字节时 requests 自动 PUT 到签名地址。<br>⚠️ 大文件两步模式中，第一步已建记录；若第二步 PUT 失败，记录由每小时过期清理回收。<br>📊 阈值调整：环境变量 <code>SMART_THRESHOLD_MB</code>（默认 1），<code>SMART_UPLOAD=0</code> 关闭自动分流（全部走中转）。</div>
 
 <h2 id="links">图片链接说明</h2>
 <table>
