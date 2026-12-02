@@ -127,13 +127,14 @@ tbody tr:hover td{background:#f8f9fb}
     <a href="#sec-top" class="on"><i class="ic">◈</i><span class="lbl">总览</span></a>
     <a href="#sec-buckets"><i class="ic">▤</i><span class="lbl">存储桶</span></a>
     <a href="#sec-import"><i class="ic">⇪</i><span class="lbl">批量导入</span></a>
+    <a href="#sec-provision"><i class="ic">⚡</i><span class="lbl">自动开通</span></a>
     <a href="#sec-keys"><i class="ic">⚿</i><span class="lbl">API 密钥</span></a>
     <div class="cap">操作</div>
     <a href="#sec-upload"><i class="ic">↑</i><span class="lbl">上传测试</span></a>
     <a href="#sec-images"><i class="ic">≣</i><span class="lbl">最近上传</span></a>
     <a href="/docs" target="_blank"><i class="ic">❯</i><span class="lbl">API 文档</span></a>
   </div>
-  <div class="side-foot">R2 Hub v1.1<br><a href="#" onclick="logout();return false" style="color:var(--err)">退出登录</a></div>
+  <div class="side-foot">R2 Hub v1.2<br><a href="#" onclick="logout();return false" style="color:var(--err)">退出登录</a></div>
 </nav>
 
 <div class="login-mask" id="loginCard">
@@ -190,6 +191,7 @@ tbody tr:hover td{background:#f8f9fb}
       <label class="f">R2 桶名<input id="f_bucket"></label>
       <label class="f">自定义 endpoint（可选）<input id="f_endpoint" placeholder="如 MinIO: http://127.0.0.1:9000"></label>
       <label class="f">公开访问域名（可选）<input id="f_pub" placeholder="https://img.example.com"></label>
+      <label class="f">巡检间隔（分钟，0=跟随全局）<input id="f_interval" type="number" min="0" placeholder="0"></label>
       <label class="f">路径风格 Path Style
         <select id="f_path"><option value="1">是（R2 / MinIO 推荐）</option><option value="0">否</option></select>
       </label>
@@ -202,16 +204,37 @@ tbody tr:hover td{background:#f8f9fb}
   </div>
 
   <div class="card" id="sec-import">
-    <h2>批量导入桶 <span class="n">适合大量账号一次接入</span></h2>
-    <textarea id="bulkText" rows="6" style="font-family:Consolas,monospace;font-size:12.5px" placeholder='方式一 JSON 数组：
+    <h2>批量导入桶 <span class="n">已有 AK/SK 的账号，纯入库，不调 CF</span></h2>
+    <textarea id="bulkText" rows="5" style="font-family:Consolas,monospace;font-size:12.5px" placeholder='方式一 JSON 数组：
 [{"label":"acc01","account_id":"xxx","access_key_id":"xxx","secret_access_key":"xxx","bucket":"mybucket","public_base_url":"https://pub-xxx.r2.dev"}]
 
-方式二 每行一个账号（竖线分隔）：
-acc01|账号ID|AccessKey|SecretKey|桶名|https://pub-xxx.r2.dev'></textarea>
+方式二 每行一个账号（竖线分隔，7 列）：
+acc01|账号ID|AccessKey|SecretKey|桶名|https://pub-xxx.r2.dev|巡检分钟'></textarea>
     <div class="row" style="margin-top:12px">
       <button onclick="bulkImport()">解析并导入</button>
       <span id="bulkResult" class="muted" style="font-size:12.5px"></span>
     </div>
+  </div>
+
+  <div class="card" id="sec-provision">
+    <div class="row between" style="margin-bottom:6px">
+      <h2 style="margin:0">自动开通（Global API Key）<span class="n">服务端自动建桶 / 绑域名 / 生成密钥</span></h2>
+      <span class="badge warn" id="provState"></span>
+    </div>
+    <p class="muted" style="font-size:12.5px;margin-bottom:12px">只给 CF 邮箱 + Global API Key 即可：自动查 Account ID → 建桶 → 建 Account Token → 派生 S3 AK/SK → 入库。<br>
+      <b>再加 DNSHE Key/Secret 可连域名一起自动搞定</b>：注册 <code>label.de5.net</code> → NS 委托到 CF → 等激活 → 绑 <code>img.label.de5.net</code>。每个 DNSHE 账号最多 3 个域名。</p>
+    <textarea id="provText" rows="5" style="font-family:Consolas,monospace;font-size:12.5px" placeholder='每行一个账号（竖线分隔）：
+label|CF邮箱|GlobalAPIKey|桶名(可空=auto)|DNSHE_Key(可空)|DNSHE_Secret(可空)|域名(可空=label.de5.net)
+
+例 1（只建桶，域名自己弄）：
+acc03|me@mail.com|cfk_xxxx|img-acc03|||
+例 2（全自动，含域名）：
+acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|'></textarea>
+    <div class="row" style="margin-top:12px">
+      <button id="provBtn" onclick="provisionAll()">开始开通</button>
+      <span id="provResult" class="muted" style="font-size:12.5px"></span>
+    </div>
+    <div id="provLog" class="hidden" style="margin-top:10px;font-family:Consolas,monospace;font-size:12px;background:#0d1016;color:#d1d5db;border-radius:10px;padding:10px 14px;max-height:260px;overflow-y:auto;white-space:pre-wrap"></div>
   </div>
 
   <div class="card" id="sec-keys">
@@ -293,7 +316,7 @@ const $ = s => document.querySelector(s);
 let TOKEN = localStorage.getItem('r2hub_token') || '';
 let editingId = null;
 let imgPage = 0;
-const IMG_PAGE_SIZE = 20;
+const IMG_PAGE_SIZE = 50;
 const MAX_GB = 9.5;
 
 async function api(path, opts = {}) {
@@ -359,9 +382,9 @@ async function loadBuckets() {
       <td><b>${esc(b.label)}</b></td>
       <td class="muted">${esc(b.account_id_masked) || '-'}</td>
       <td>${esc(b.bucket)}</td>
-      <td>${b.public_base_url ? esc(b.public_base_url) : '<span class="muted">走代理 /f/</span>'}</td>
+      <td>${b.public_base_url ? '<a href="' + esc(b.public_base_url) + '" target="_blank">' + esc(b.public_base_url.replace(/^https?:\/\//, '')) + '</a>' : '<span class="muted">走代理 /f/</span>'}</td>
       <td>${b.platform_count} 个 · ${fmtSize(b.platform_bytes)}${b.failed_count >= 5 ? ' <span class="badge warn">异常</span>' : ''}</td>
-      <td class="muted" style="font-size:11.5px">${ok === null ? '未检查' : (ok ? '<span class="okc">✓</span> ' : '<span class="err">✗</span> ') + esc((b.last_checked || '').slice(5, 16))}${b.last_status && !ok ? '<br>' + esc(b.last_status.slice(0, 36)) : ''}</td>
+      <td class="muted" style="font-size:11.5px">${b.check_interval_min ? '每 ' + b.check_interval_min + ' 分' : '全局'}<br>${ok === null ? '未检查' : (ok ? '<span class="okc">✓</span> ' : '<span class="err">✗</span> ') + esc((b.last_checked || '').slice(5, 16))}${b.last_status && !ok ? '<br>' + esc(b.last_status.slice(0, 36)) : ''}</td>
       <td><span class="badge ${b.enabled ? 'on' : 'off'}">${b.enabled ? '启用' : '停用'}</span></td>
       <td class="toolbar">
         <button class="ghost sm" onclick="testOne(${b.id}, this)">测试</button>
@@ -413,12 +436,13 @@ function openEditForm(b) {
   $('#f_account').value = ''; $('#f_account').placeholder = b.account_id_masked ? '已保存（' + b.account_id_masked + '），留空保持不变' : 'CF 账号 ID';
   $('#f_ak').value = ''; $('#f_ak').placeholder = b.access_key_id_masked ? '已保存（' + b.access_key_id_masked + '），留空保持不变' : '';
   $('#f_bucket').value = b.bucket; $('#f_endpoint').value = b.endpoint || ''; $('#f_pub').value = b.public_base_url || '';
+  $('#f_interval').value = b.check_interval_min || '';
   $('#f_path').value = b.path_style ? '1' : '0'; $('#f_enabled').value = b.enabled ? '1' : '0';
   $('#sec-form').scrollIntoView({behavior: 'smooth'});
 }
 function resetForm() {
   editingId = null; $('#editTitle') && ($('#editTitle').textContent = '添加桶');
-  ['f_label','f_account','f_ak','f_sk','f_bucket','f_endpoint','f_pub'].forEach(id => { $('#'+id).value = ''; });
+  ['f_label','f_account','f_ak','f_sk','f_bucket','f_endpoint','f_pub','f_interval'].forEach(id => { $('#'+id).value = ''; });
   $('#f_ak').placeholder = ''; $('#f_account').placeholder = 'CF 账号 ID，自动拼 R2 endpoint';
   $('#f_path').value = '1'; $('#f_enabled').value = '1';
 }
@@ -429,6 +453,7 @@ async function saveBucket() {
     bucket: $('#f_bucket').value.trim(), endpoint: $('#f_endpoint').value.trim(),
     public_base_url: $('#f_pub').value.trim(),
     path_style: $('#f_path').value === '1', enabled: $('#f_enabled').value === '1',
+    check_interval_min: parseInt($('#f_interval').value) || 0,
   };
   if (!body.label || !body.bucket) return toast('名称和桶名必填', true);
   try {
@@ -453,9 +478,9 @@ async function bulkImport() {
     if (text.startsWith('[')) {
       arr = JSON.parse(text);
     } else {
-      arr = text.split('\n').filter(l => l.trim()).map(line => {
+      arr = text.split('\n').filter(l => l.trim() && !l.trim().startsWith('#')).map(line => {
         const p = line.split('|').map(s => s.trim());
-        return {label: p[0], account_id: p[1] || '', access_key_id: p[2] || '', secret_access_key: p[3] || '', bucket: p[4] || '', public_base_url: p[5] || ''};
+        return {label: p[0], account_id: p[1] || '', access_key_id: p[2] || '', secret_access_key: p[3] || '', bucket: p[4] || '', public_base_url: p[5] || '', check_interval_min: parseInt(p[6]) || 0};
       });
     }
   } catch (e) { return toast('解析失败: ' + e.message, true); }
@@ -463,9 +488,42 @@ async function bulkImport() {
   try {
     const r = await api('/api/buckets/bulk', {method:'POST', json: {buckets: arr}});
     $('#bulkResult').innerHTML = `<span class="okc">成功导入 ${r.added.length} 个</span>` +
-      (r.skipped.length ? `，跳过 ${r.skipped.length} 个（${r.skipped.map(s => esc(s.label) + '：' + s.reason).join('；')}）` : '');
+      (r.skipped.length ? `，跳过 ${r.skipped.length} 个（${r.skipped.map(s => esc(s.label) + '：' + esc(s.reason)).join('；')}）` : '');
     if (r.added.length) { $('#bulkText').value = ''; loadBuckets(); }
   } catch (e) { toast(e.message, true); }
+}
+
+/* ---- 自动开通：逐行调 /api/buckets/provision，串行避免 CF 限速 ---- */
+async function provisionAll() {
+  const lines = $('#provText').value.split('\n').filter(l => l.trim() && !l.trim().startsWith('#'));
+  if (!lines.length) return toast('没有可开通的行', true);
+  if (!confirm(`将开通 ${lines.length} 个账号，每个会调用 CF API（含 DNSHE 时等域名激活，可能 1-10 分钟/个）。继续？`)) return;
+  const log = $('#provLog'); log.classList.remove('hidden'); log.textContent = '';
+  const btn = $('#provBtn'); btn.disabled = true;
+  $('#provState').textContent = '运行中'; $('#provState').className = 'badge warn';
+  const okList = [], failList = [];
+  for (const line of lines) {
+    const p = line.split('|').map(s => s.trim());
+    const body = {label: p[0], cf_email: p[1], cf_global_key: p[2], bucket: p[3] || '', dnshe_api_key: p[4] || '', dnshe_api_secret: p[5] || '', zone_name: p[6] || ''};
+    log.textContent += `\n▶ ${p[0]} ${p[4] ? '(含域名)' : ''} …\n`;
+    log.scrollTop = log.scrollHeight;
+    const t0 = Date.now();
+    try {
+      const r = await api('/api/buckets/provision', {method: 'POST', json: body});
+      const dt = ((Date.now() - t0) / 1000).toFixed(0);
+      log.textContent += `  ✅ ${dt}s  bucket=${r.bucket}  ${r.public_base_url}\n`;
+      okList.push(p[0]);
+    } catch (e) {
+      log.textContent += `  ❌ ${e.message}\n`;
+      failList.push(`${p[0]}: ${e.message.slice(0, 60)}`);
+    }
+    log.scrollTop = log.scrollHeight;
+  }
+  btn.disabled = false;
+  $('#provState').textContent = okList.length + ' 成功' + (failList.length ? ' / ' + failList.length + ' 失败' : '');
+  $('#provState').className = 'badge ' + (failList.length ? 'off' : 'on');
+  $('#provResult').innerHTML = `<span class="okc">${okList.length} 个已入库</span>` + (failList.length ? `，<span class="err">${failList.length} 个失败</span>` : '');
+  if (okList.length) { $('#provText').value = ''; loadBuckets(); }
 }
 
 const drop = $('#drop'), fileInput = $('#fileInput');
@@ -555,7 +613,7 @@ $('#tokenInput').addEventListener('keydown', e => { if (e.key === 'Enter') login
 setInterval(() => { const el = $('#nowTime'); if(el) el.textContent = new Date().toLocaleString('zh-CN', {hour12:false}); }, 1000);
 
 /* 侧边栏高亮：点击立即切换 + 滚动跟随 */
-const secIds = ['sec-top','sec-buckets','sec-import','sec-keys','sec-upload','sec-images'];
+const secIds = ['sec-top','sec-buckets','sec-import','sec-provision','sec-keys','sec-upload','sec-images'];
 const navA = document.querySelectorAll('.nav a');
 function setNavActive(hash) {
   navA.forEach(a => a.classList.toggle('on', a.getAttribute('href') === hash));

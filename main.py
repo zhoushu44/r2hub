@@ -68,17 +68,34 @@ def auth_upload(request: Request):
 class BucketIn(BaseModel):
     label: str
     account_id: str = ""
-    access_key_id: str
-    secret_access_key: str
+    access_key_id: str = ""
+    secret_access_key: str = ""
     bucket: str
     endpoint: str = ""
     public_base_url: str = ""
     path_style: bool = True
     enabled: bool = True
+    check_interval_min: int = 0  # 0 = follow global CHECK_INTERVAL_MIN
 
 
 class BulkIn(BaseModel):
     buckets: list[BucketIn]
+
+
+class ProvisionIn(BaseModel):
+    """One account to auto-provision with a Global API Key (+ optional DNSHE for the domain)."""
+    label: str
+    cf_email: str
+    cf_global_key: str
+    bucket: str = ""
+    zone_name: str = ""
+    account_id: str = ""
+    dnshe_api_key: str = ""
+    dnshe_api_secret: str = ""
+    root_domain: str = "de5.net"
+    zone_name: str = ""
+    public_host: str = ""  # custom hostname; default img.{zone}, falls back to {label}.{zone}
+    wait_zone: bool = True
 
 
 class ApiKeyIn(BaseModel):
@@ -164,11 +181,26 @@ def _persist_test(conn, bid: int, result: dict):
     )
 
 
-def _check_all_sync() -> list:
+def _check_all_sync(only_due: bool = False) -> list:
+    """Check all enabled buckets. only_due=True respects per-bucket check_interval_min."""
+    from datetime import datetime, timedelta
+
     report = []
+    now = datetime.now()
     with db() as conn:
         rows = conn.execute("SELECT * FROM buckets WHERE enabled=1").fetchall()
     for row in rows:
+        if only_due:
+            iv = int(row["check_interval_min"] or 0) or CHECK_INTERVAL_MIN
+            if iv <= 0:
+                continue
+            last = row["last_checked"]
+            if last:
+                try:
+                    if now - datetime.strptime(last, "%Y-%m-%d %H:%M:%S") < timedelta(minutes=iv):
+                        continue
+                except ValueError:
+                    pass
         result = head_bucket(row)
         with db() as conn:
             _persist_test(conn, row["id"], result)
@@ -184,8 +216,8 @@ def _check_all_sync() -> list:
     return report
 
 
-async def _check_all_async():
-    return await asyncio.to_thread(_check_all_sync)
+async def _check_all_async(only_due: bool = False):
+    return await asyncio.to_thread(_check_all_sync, only_due)
 
 
 @app.post("/api/buckets/check_all")
@@ -209,10 +241,11 @@ async def scheduled_health_check():
         return
 
     async def runner():
+        # tick every minute; each bucket is checked when its own interval has elapsed
         while True:
-            await asyncio.sleep(CHECK_INTERVAL_MIN * 60)
+            await asyncio.sleep(60)
             try:
-                await _check_all_async()
+                await _check_all_async(only_due=True)
             except Exception:
                 pass
 
@@ -247,11 +280,27 @@ def list_buckets(_=Depends(auth)):
             "failed_count": r["failed_count"],
             "last_checked": r["last_checked"],
             "last_status": r["last_status"],
+            "check_interval_min": r["check_interval_min"] or 0,
             "platform_count": counts.get(r["id"], {}).get("count", 0),
             "platform_bytes": r["used"],
         }
         for r in rows
     ]
+
+
+def _bucket_values(b: BucketIn) -> tuple:
+    return (
+        b.label.strip(),
+        b.account_id.strip(),
+        b.access_key_id.strip(),
+        b.secret_access_key.strip(),
+        b.bucket.strip(),
+        b.endpoint.strip(),
+        b.public_base_url.strip().rstrip("/"),
+        1 if b.path_style else 0,
+        1 if b.enabled else 0,
+        int(b.check_interval_min or 0),
+    )
 
 
 @app.post("/api/buckets")
@@ -266,19 +315,9 @@ def add_bucket(b: BucketIn, _=Depends(auth)):
         bid = insert_returning_id(
             conn,
             """INSERT INTO buckets(label,account_id,access_key_id,secret_access_key,bucket,
-               endpoint,public_base_url,path_style,enabled)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (
-                b.label,
-                b.account_id.strip(),
-                b.access_key_id.strip(),
-                b.secret_access_key.strip(),
-                b.bucket.strip(),
-                b.endpoint.strip(),
-                b.public_base_url.strip().rstrip("/"),
-                1 if b.path_style else 0,
-                1 if b.enabled else 0,
-            ),
+               endpoint,public_base_url,path_style,enabled,check_interval_min)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            _bucket_values(b),
         )
     return {"id": bid}
 
@@ -298,18 +337,9 @@ def bulk_add(payload: BulkIn, _=Depends(auth)):
                 continue
             conn.execute(
                 """INSERT INTO buckets(label,account_id,access_key_id,secret_access_key,bucket,
-                   endpoint,public_base_url,path_style,enabled) VALUES(?,?,?,?,?,?,?,?,?)""",
-                (
-                    b.label,
-                    b.account_id.strip(),
-                    b.access_key_id.strip(),
-                    b.secret_access_key.strip(),
-                    b.bucket.strip(),
-                    b.endpoint.strip(),
-                    b.public_base_url.strip().rstrip("/"),
-                    1 if b.path_style else 0,
-                    1 if b.enabled else 0,
-                ),
+                   endpoint,public_base_url,path_style,enabled,check_interval_min)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                _bucket_values(b),
             )
             added.append(b.label)
     return {"added": added, "skipped": skipped}
@@ -326,7 +356,7 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
             raise HTTPException(409, f"名称 {b.label} 已存在")
         conn.execute(
             """UPDATE buckets SET label=?, account_id=?, access_key_id=?, secret_access_key=?,
-               bucket=?, endpoint=?, public_base_url=?, path_style=?, enabled=? WHERE id=?""",
+               bucket=?, endpoint=?, public_base_url=?, path_style=?, enabled=?, check_interval_min=? WHERE id=?""",
             (
                 b.label.strip(),
                 b.account_id.strip() or row["account_id"],
@@ -337,10 +367,46 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
                 b.public_base_url.strip().rstrip("/"),
                 1 if b.path_style else 0,
                 1 if b.enabled else 0,
+                int(b.check_interval_min or 0),
                 bid,
             ),
         )
     return {"ok": True}
+
+
+@app.post("/api/buckets/provision")
+async def provision_bucket(p: ProvisionIn, _=Depends(auth)):
+    """Auto-onboard one CF account: (DNSHE domain) → CF zone → bucket → custom domain → token → S3 creds → insert.
+    Long-running (waits for zone activation); run in thread. Progress goes to server log."""
+    from cfprovision import CFError, provision
+
+    p.label = p.label.strip()
+    if not p.label or not p.cf_email or not p.cf_global_key:
+        raise HTTPException(400, "label / cf_email / cf_global_key 必填")
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM buckets WHERE label=?", (p.label,)).fetchone():
+            raise HTTPException(409, f"名称 {p.label} 已存在")
+
+    def run():
+        return provision(p.model_dump(), on_progress=lambda m: None)
+
+    try:
+        r = await asyncio.to_thread(run)
+    except CFError as e:
+        raise HTTPException(502, f"开通失败: {str(e)[:300]}")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"开通失败: {str(e)[:300]}")
+
+    with db() as conn:
+        bid = insert_returning_id(
+            conn,
+            """INSERT INTO buckets(label,account_id,access_key_id,secret_access_key,bucket,
+               endpoint,public_base_url,path_style,enabled,check_interval_min)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (r["label"], r["account_id"], r["access_key_id"], r["secret_access_key"], r["bucket"], r["endpoint"],
+             r["public_base_url"], 1, 1, 0),
+        )
+    return {"id": bid, **{k: v for k, v in r.items() if k not in ("secret_access_key", "access_key_id")}}
 
 
 @app.delete("/api/buckets/{bid}")
@@ -543,7 +609,7 @@ def presign_confirm(p: PresignConfirmIn, _=Depends(auth_upload)):
 @app.get("/api/images")
 def list_images(
     bucket: Optional[str] = None,
-    limit: int = Query(50, le=500),
+    limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     _=Depends(auth),
 ):

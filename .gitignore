@@ -17,3 +17,8 @@ ultra_result.json
 downloaded.png
 test.png
 big.bin
+
+# 本地调试与临时产物
+.cf-cdp-profile/
+artifacts/
+*.local.db

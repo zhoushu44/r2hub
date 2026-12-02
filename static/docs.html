@@ -82,6 +82,7 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
     <a href="#auth"><span class="lbl">鉴权方式</span></a>
     <div class="cap">接口</div>
     <a href="#api"><span class="lbl">接口总览</span></a>
+    <a href="#provision"><span class="lbl">自动开通（Global Key）</span></a>
     <a href="#upload"><span class="lbl">直接上传</span></a>
     <a href="#presign"><span class="lbl">预签名直传</span></a>
     <a href="#links"><span class="lbl">图片链接说明</span></a>
@@ -108,7 +109,11 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <tr><td>5</td><td>创建 API 令牌（对象读和写）</td><td>R2 → 管理 R2 API 令牌</td><td>平台无法上传</td></tr>
 <tr><td>6</td><td>复制 Account ID + AK + Secret 到本平台</td><td>Secret 只显示一次</td><td>—</td></tr>
 </table>
-<div class="note">📌 <b>建议顺手做：</b>每个账号绑卡后在「结算 → 通知」加预算告警（如 $0.5），超额立刻收邮件；开启两步验证防封号。<br>💡 批量接入用控制台「批量导入」行格式：<code>名称|AccountID|AK|SK|桶名|公开域名</code> 一行一号。</div>
+<div class="note">📌 <b>建议顺手做：</b>每个账号绑卡后在「结算 → 通知」加预算告警（如 $0.5），超额立刻收邮件；开启两步验证防封号。<br>💡 批量接入用控制台「批量导入」行格式：<code>名称|AccountID|AK|SK|桶名|公开域名|巡检分钟</code> 一行一号。</div>
+
+<div class="note" style="background:#f0fdf4;border-color:#bbf7d0"><b style="color:#15803d">⚡ 不想手动做第 3～6 步？用「自动开通」。</b><br>
+只需 CF 邮箱 + <b>Global API Key</b>（控制台 → 我的个人资料 → API 令牌 → Global API Key），服务端自动：查 Account ID → 建桶 → 建 Account Token → 派生 S3 AK/SK → 入库。<br>
+<b>再加 DNSHE Key/Secret 连域名也一起搞定</b>：注册 <code>label.de5.net</code> → NS 委托 → CF 加 zone 等激活 → 绑 <code>img.label.de5.net</code>，全程不碰浏览器。详见 <a href="#provision">自动开通接口</a>。</div>
 
 <h2 id="params">❓ 这些参数怎么获取？</h2>
 <p class="muted">全程在 Cloudflare 控制台操作：<a href="https://dash.cloudflare.com/" target="_blank">dash.cloudflare.com ↗</a></p>
@@ -151,12 +156,56 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <tr><td><span class="method post">POST</span><code>/api/presign/confirm</code></td><td><span class="tag auth">API Key</span></td><td>可选：回报真实大小</td></tr>
 <tr><td><span class="method get">GET</span><code>/b/{key}</code></td><td><span class="tag pub">公开</span></td><td>统一短链，302 跳转或代理输出</td></tr>
 <tr><td><span class="method get">GET</span><code>/f/{label}/{key}</code></td><td><span class="tag pub">公开</span></td><td>指定桶的代理下载</td></tr>
-<tr><td><span class="method get">GET</span><code>/api/images</code></td><td><span class="tag auth">管理员</span></td><td>上传记录分页列表</td></tr>
+<tr><td><span class="method get">GET</span><code>/api/images</code></td><td><span class="tag auth">管理员</span></td><td>上传记录分页列表（默认 50/页）</td></tr>
 <tr><td><span class="method del">DEL</span><code>/api/images/{id}</code></td><td><span class="tag auth">管理员</span></td><td>删除记录并删除云端对象</td></tr>
-<tr><td><span class="method post">POST</span><code>/api/buckets/bulk</code></td><td><span class="tag auth">管理员</span></td><td>批量导入桶配置（JSON 数组）</td></tr>
+<tr><td><span class="method post">POST</span><code>/api/buckets/bulk</code></td><td><span class="tag auth">管理员</span></td><td>批量导入已有 AK/SK 的桶（JSON 数组）</td></tr>
+<tr><td><span class="method post">POST</span><code>/api/buckets/provision</code></td><td><span class="tag auth">管理员</span></td><td><b>自动开通</b>：Global Key → 建桶/绑域名/派生凭证（可含 DNSHE）</td></tr>
 <tr><td><span class="method post">POST</span><code>/api/buckets/check_all</code></td><td><span class="tag auth">管理员</span></td><td>手动触发全量巡检，死号自动停用</td></tr>
 <tr><td><span class="method get">GET</span><code>/api/keys</code> 等</td><td><span class="tag auth">管理员</span></td><td>API 密钥增删改查（见控制台）</td></tr>
 </table>
+
+<h2 id="provision">自动开通（Global API Key 一键接入）</h2>
+<p>给一个 CF 账号的 Global API Key，服务端自动完成建桶、绑域名、生成密钥，<b>不需要先手动在 CF 控制台点任何东西</b>。可选加 DNSHE 凭证把域名也自动注册并委托给 CF。</p>
+<pre><code>curl -X POST http://你的地址:8100/api/buckets/provision \
+  -H "Authorization: Bearer 管理员Token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "label": "acc05",
+    "cf_email": "me@example.com",
+    "cf_global_key": "cfk_xxxx",
+    "bucket": "",                  // 可空 → 自动 img-acc05
+    "dnshe_api_key": "cfsd_xxxx",  // 可空 → 不自动弄域名
+    "dnshe_api_secret": "xxxx",
+    "zone_name": "",               // 可空 → label.de5.net
+    "root_domain": "de5.net"
+  }'</code></pre>
+<table>
+<tr><th style="width:170px">字段</th><th>必填</th><th>说明</th></tr>
+<tr><td>label</td><td>是</td><td>唯一代号，也是域名前缀</td></tr>
+<tr><td>cf_email / cf_global_key</td><td>是</td><td>CF 登录邮箱 + Global API Key（<b>非</b> R2 的 AK/SK）</td></tr>
+<tr><td>bucket</td><td>否</td><td>桶名，默认 <code>img-{label}</code>；已存在则复用</td></tr>
+<tr><td>dnshe_api_key / dnshe_api_secret</td><td>否</td><td>传了就自动：注册域名 → NS 委托 → CF zone 激活 → 绑 <code>img.{zone}</code></td></tr>
+<tr><td>zone_name</td><td>否</td><td>默认 <code>{label}.{root_domain}</code></td></tr>
+<tr><td>root_domain</td><td>否</td><td>DNSHE 后缀，默认 <code>de5.net</code>（可选 us.ci / cc.cd）</td></tr>
+</table>
+<div class="note">⏱ 含 DNSHE 时需等 CF 校验 NS 并激活 zone，通常 1～5 分钟；接口会阻塞到完成后返回。<br>🔒 服务端只把派生出的 S3 AK/SK 入库，<b>Global API Key 不落盘</b>。<br>📦 DNSHE 每账号限 3 个域名；到期前 180 天内可免费续期。</div>
+
+<h3>控制台批量格式（自动开通卡）</h3>
+<pre><code># label|CF邮箱|GlobalAPIKey|桶名|DNSHE_Key|DNSHE_Secret|域名
+acc03|me@mail.com|cfk_xxxx|img-acc03|||
+acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|</code></pre>
+<p class="muted">逐行串行执行，日志实时显示。每行约 5～60 秒（含域名时更久）。</p>
+
+<h3>响应</h3>
+<pre><code>{
+  "id": 3,
+  "label": "acc05",
+  "account_id": "1bc18ded…",
+  "bucket": "img-acc05",
+  "public_base_url": "https://img.acc05.de5.net",
+  "zone_id": "ef693aee…",
+  "zone_name": "acc05.de5.net"
+}</code></pre>
 
 <h2 id="upload">方式一：直接上传（简单）</h2>
 <pre><code>curl -X POST http://你的地址:8100/upload \
@@ -228,7 +277,7 @@ print(p["url"])         # 最终直链</code></pre>
 <tr><td>自定义请求头</td><td><code>{"Authorization": "Bearer r2h_你的密钥"}</code></td></tr>
 </table>
 
-<p class="muted" style="margin-top:44px;font-size:12.5px">R2 Hub v1.1 · 单用户多账号 R2 聚合图床 · 轮询分发 / 故障切换 / 容量配额 / 自动巡检</p>
+<p class="muted" style="margin-top:44px;font-size:12.5px">R2 Hub v1.2 · 单用户多账号 R2 聚合图床 · 轮询分发 / 故障切换 / 容量配额 / 自动巡检</p>
 </div>
 
 <script>
