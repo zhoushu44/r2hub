@@ -593,18 +593,21 @@ async def smart_upload(
 
     use_direct = mode == "direct" or (mode == "auto" and SMART_ENABLED and len(data) >= SMART_THRESHOLD_MB * 1024 * 1024)
     if use_direct:
-        from fastapi.responses import Response
-
         presign_result = _presign_core(fname, len(data), ctype, bucket, base)
-        resp = Response(status_code=307)
-        resp.headers["Location"] = presign_result["upload_url"]
-        # carry the info the client needs after following the redirect
-        resp.headers["X-R2Hub-Key"] = presign_result["key"]
-        resp.headers["X-R2Hub-Short-Url"] = presign_result["short_url"]
-        resp.headers["X-R2Hub-Url"] = presign_result["url"]
-        resp.headers["X-R2Hub-Bucket"] = presign_result["bucket"]
-        resp.headers["Access-Control-Expose-Headers"] = "Location, X-R2Hub-Key, X-R2Hub-Short-Url, X-R2Hub-Url, X-R2Hub-Bucket"
-        return resp
+        if request.query_params.get("redirect") == "1":
+            # HTTP-native mode: 307, standards-compliant clients (requests/httpx/curl -L) re-PUT to R2.
+            from fastapi.responses import Response
+
+            resp = Response(status_code=307)
+            resp.headers["Location"] = presign_result["upload_url"]
+            resp.headers["X-R2Hub-Key"] = presign_result["key"]
+            resp.headers["X-R2Hub-Short-Url"] = presign_result["short_url"]
+            resp.headers["X-R2Hub-Url"] = presign_result["url"]
+            resp.headers["X-R2Hub-Bucket"] = presign_result["bucket"]
+            resp.headers["Access-Control-Expose-Headers"] = "Location, X-R2Hub-Key, X-R2Hub-Short-Url, X-R2Hub-Url, X-R2Hub-Bucket"
+            return resp
+        # default: two-step JSON (works with EVERY http client) — client PUTs bytes to upload_url itself
+        return presign_result
     return await asyncio.to_thread(_do_upload_sync, data, fname, ctype, base, bucket)
 
 
