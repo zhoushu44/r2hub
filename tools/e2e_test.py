@@ -35,7 +35,9 @@ def multipart(field, filename, content, ctype="image/png"):
 
 
 def req(method, url, data=None, headers=None, timeout=60):
-    r = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    # Cloudflare blocks the default "Python-urllib" UA (403 error 1010). Send a browser UA.
+    h = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36", **(headers or {})}
+    r = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
         resp = urllib.request.urlopen(r, timeout=timeout)
         return resp.status, resp.read(), dict(resp.headers)
@@ -67,10 +69,14 @@ def main():
     s, b, _ = req("POST", f"{R2}/api/presign/confirm", json.dumps({"key": pre["key"], "size": len(png)}).encode(), {**H, "Content-Type": "application/json"})
     print(f"  confirm: http={s} {b[:40]}")
 
-    # --- 3. download via public custom domain (CF edge) ---
+    # --- 3. download via public custom domain (CF edge); new hostnames need a few seconds for cert issuance ---
     for name, key in (("multipart", up["key"]), ("presign", pre["key"])):
         t0 = time.time()
-        s, data, hd = req("GET", f"{pub}/{key}")
+        for attempt in range(8):
+            s, data, hd = req("GET", f"{pub}/{key}")
+            if s == 200:
+                break
+            time.sleep(3 if s in (403, 0) else 0.3)
         sha1 = hashlib.sha256(data).hexdigest()
         ok = sha1 == sha0
         print(f"[3 download {name}] http={s} bytes={len(data)} {time.time()-t0:.2f}s type={hd.get('Content-Type')} sha_match={ok}")

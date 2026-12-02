@@ -6,7 +6,8 @@
 
 ## 功能特性
 
-- **多账号桶管理** — 每个桶独立凭证（Account ID / AK / SK），支持批量导入（JSON 数组或每行一条）
+- **自动开通（Global API Key）** — 只给 CF 邮箱 + Global API Key，服务端自动建桶 / 建 Token / 派生 S3 密钥；加 DNSHE Key 连域名一起自动注册并委托给 CF，100 个账号 100 行粘贴即接入
+- **多账号桶管理** — 每个桶独立凭证（Account ID / AK / SK），支持批量导入（JSON 数组或每行一条）；每个桶可单独设巡检间隔
 - **轮询分发 + 故障切换** — 上传自动在健康桶间均摊；某号临时故障自动换下一个重试
 - **容量配额防护** — 单桶累计超 `MAX_BUCKET_GB`（默认 9.5G）自动跳过，杜绝超额扣费
 - **自动巡检** — 后台定时检查所有桶连通性，鉴权失败死号自动停用
@@ -65,6 +66,23 @@ python main.py          # Windows 可直接双击 start.bat
 | 6 | 粘贴到本平台「添加桶」或「批量导入」 | 管理页 |
 
 详细图文教程见部署后的公开文档：**`http://你的地址:8100/docs#cf-setup`**
+
+### 自动接入（推荐，不用手动做 3～6 步）
+
+控制台「自动开通」卡，每行一个账号，竖线分隔：
+
+```
+# label|CF邮箱|GlobalAPIKey|桶名(空=auto)|DNSHE_Key(空)|DNSHE_Secret(空)|域名(空=label.de5.net)
+acc03|me@mail.com|cfk_xxxx|img-acc03|||              ← 只建桶，域名自己弄
+acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|    ← 全自动：注册 acc04.de5.net → NS 委托 → 绑 img.acc04.de5.net
+```
+
+服务端对每行：查 Account ID → 建桶 → 建 Account Token → 派生 S3 AK/SK（`AK=token.id`，`SK=SHA256(token.value)`）→ 入库；带 DNSHE 时额外注册域名、把 NS 指到 CF、等 zone 激活、绑 `img.{域名}`。Global API Key 只在请求时使用，**不落盘**。
+
+> DNSHE（dnshe.com）免费域名：后缀 `de5.net` / `us.ci` / `cc.cd`，每账号 3 个，1 年有效、到期前 180 天免费续期，已收录 PSL 所以 CF 可直接加为 zone。API 在 `my.dnshe.com` → 域名管理 → API 管理 创建。
+> 同样逻辑的命令行版：`scripts/onboard.sh`。
+
+等价 API：`POST /api/buckets/provision`，字段见 `/docs#provision`。
 
 ## API
 
@@ -159,11 +177,14 @@ push 到 `main` 分支 → GitHub Actions 自动：amd64 冒烟测试 → 多架
 
 ```
 r2hub/
-├── main.py            # FastAPI 全部路由
+├── main.py            # FastAPI 全部路由（含 /api/buckets/provision 自动开通）
 ├── s3util.py          # boto3 客户端缓存、选桶策略、签名
+├── cfprovision.py     # Cloudflare 控制面客户端 + 自动开通流程（建桶/绑域名/派生凭证）
+├── dnshe.py           # DNSHE 免费域名 API 客户端（注册/NS 委托）
 ├── db.py              # SQLite / PostgreSQL 双后端
 ├── static/index.html  # 中文管理控制台
 ├── static/docs.html   # 公开 API 文档
+├── scripts/onboard.sh # 服务器端一键开通脚本（与接口等价）
 ├── full_test.py       # 46 项回归测试
 ├── stress_test.py     # 高并发压测脚本
 ├── start.bat          # Windows 一键启动
