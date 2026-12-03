@@ -255,7 +255,8 @@ acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|</code></pre>
   }
 }</code></pre>
 <p>使用 Global API Key 自动开通并取得对应 zone 时，服务端会<b>尽力为该 zone 启用 Cloudflare Image Transformations</b>；启用失败不会阻塞开通。响应中的 <code>image_transformations</code> 为 <code>{status: 'enabled'|'failed', message: ...}</code>：<code>status</code> 表示启用结果，<code>message</code> 提供说明。即使显示已启用，也<b>不保证 Worker 不会覆盖或拦截图片转换请求</b>，请实际测试访问效果。</p>
-<p>通过普通 S3 AK/SK 凭据导入已有桶无法修改 Cloudflare zone 设置；如需图片转换，请自行在对应 zone 的 Cloudflare 控制台启用并检查相关配置。</p>
+<p>普通 S3 AK/SK 导入不会自动修改 Cloudflare 设置。管理员可在「CF 账号」保存桶所属账号的管理凭据，再点击桶的「开启转换」；也可调用 <code>POST /api/cf-accounts</code>（JSON 字段 <code>account_id</code>、<code>email</code>、<code>global_key</code>、<code>api_token</code>）和 <code>POST /api/buckets/{id}/transformations/enable</code>，均需管理员 Bearer Token。留空密钥保留旧值，密钥不在列表返回；可保存两种凭据；管理请求有 Global Key 时优先使用它，单独更新 Token 时会移除旧 Global Key。可删除账号的本地凭据，但需另在 Cloudflare 撤销。启用影响整个 Zone，不自动订购套餐，也不保证图片请求实际可用。</p>
+<p>凭据加密所需的 <code>CF_CREDENTIALS_KEY</code> 必须在服务器独立设置和安全备份；丢失后密文无法解密。应使用最小权限凭据，仅通过 HTTPS 操作。系统不会在后台定时自动开启。</p>
 <h3>使用图片转换</h3>
 <p>在已启用转换的自定义域名下，将对象路径放在转换路径之后，例如：</p>
 <pre><code>https://img.acc05.de5.net/cdn-cgi/image/width=200,format=webp/对象路径</code></pre>

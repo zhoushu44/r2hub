@@ -6,6 +6,7 @@ services:
       - "${PORT:-8100}:8100"
     environment:
       - ADMIN_TOKEN=${ADMIN_TOKEN:?请在 .env 中设置 ADMIN_TOKEN}
+      - CF_CREDENTIALS_KEY=${CF_CREDENTIALS_KEY:-}
       - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-50}
       - MAX_BUCKET_GB=${MAX_BUCKET_GB:-9.5}
       - UNHEALTHY_FAILS=${UNHEALTHY_FAILS:-5}

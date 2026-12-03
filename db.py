@@ -129,6 +129,15 @@ CREATE TABLE IF NOT EXISTS images (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_images_bucket ON images(bucket_id, id DESC);
+CREATE TABLE IF NOT EXISTS cloudflare_credentials (
+    account_ref TEXT PRIMARY KEY,
+    account_id_cipher TEXT NOT NULL,
+    email_cipher TEXT NOT NULL,
+    global_api_key_cipher TEXT,
+    api_token_cipher TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS op_counters (
     bucket_id INTEGER NOT NULL,
@@ -177,6 +186,15 @@ PG_SCHEMA = [
         created_at TEXT NOT NULL DEFAULT (now()::text)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_images_bucket ON images(bucket_id, id DESC)",
+    """CREATE TABLE IF NOT EXISTS cloudflare_credentials (
+        account_ref TEXT PRIMARY KEY,
+        account_id_cipher TEXT NOT NULL,
+        email_cipher TEXT NOT NULL,
+        global_api_key_cipher TEXT,
+        api_token_cipher TEXT,
+        created_at TEXT NOT NULL DEFAULT (now()::text),
+        updated_at TEXT NOT NULL DEFAULT (now()::text)
+    )""",
     "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS op_counters (
         bucket_id BIGINT NOT NULL,

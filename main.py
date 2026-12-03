@@ -6,6 +6,7 @@ import mimetypes
 import os
 import secrets
 from typing import Optional
+from urllib.parse import urlsplit, quote
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import RedirectResponse, StreamingResponse
@@ -102,6 +103,13 @@ class ProvisionIn(BaseModel):
     zone_name: str = ""
     public_host: str = ""  # custom hostname; default img.{zone}, falls back to {label}.{zone}
     wait_zone: bool = True
+
+
+class CloudflareAccountIn(BaseModel):
+    account_id: str
+    email: Optional[str] = None
+    global_key: Optional[str] = None
+    api_token: Optional[str] = None
 
 
 class ApiKeyIn(BaseModel):
@@ -462,6 +470,104 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
             ),
         )
     return {"ok": True}
+
+
+@app.get("/api/cf-accounts")
+def cloudflare_accounts(_=Depends(auth)):
+    from cfcredentials import CredentialError, list_credentials
+    try:
+        return list_credentials()
+    except CredentialError:
+        raise HTTPException(503, "Cloudflare 凭据加密配置不可用") from None
+
+
+@app.post("/api/cf-accounts")
+def save_cloudflare_account(p: CloudflareAccountIn, _=Depends(auth)):
+    from cfcredentials import CredentialError, get_credentials, upsert
+    account_id = p.account_id.strip().lower()
+    if len(account_id) != 32 or any(c not in '0123456789abcdef' for c in account_id):
+        raise HTTPException(400, "Account ID 格式无效")
+    try:
+        old = get_credentials(account_id)
+        email = (p.email or '').strip() if p.email is not None else (old or {}).get('email', '')
+        # Preserve both keys for storage. A newly provided token selects token-only
+        # control-plane auth by clearing the older Global Key.
+        global_key = p.global_key
+        api_token = p.api_token
+        if api_token and global_key is None:
+            global_key = ''
+        final_global = bool(global_key) if global_key is not None else bool(old and old['has_global_api_key'])
+        final_token = bool(api_token) if api_token is not None else bool(old and old['has_api_token'])
+        if not final_global and not final_token:
+            raise HTTPException(400, "请提供 Cloudflare 凭据")
+        if final_global and not email:
+            raise HTTPException(400, "Global API Key 需要邮箱")
+        upsert(account_id, email, global_key, api_token)
+        return {"status": "ok", "message": "账号凭据已加密保存"}
+    except CredentialError:
+        raise HTTPException(503, "Cloudflare 凭据加密配置不可用") from None
+
+
+@app.delete("/api/cf-accounts/{account_id}")
+def remove_cloudflare_account(account_id: str, _=Depends(auth)):
+    from cfcredentials import CredentialError, delete_credentials
+    try:
+        delete_credentials(account_id.strip().lower())
+        return {"status": "ok", "message": "本系统中的凭据已删除，请另在 Cloudflare 撤销"}
+    except CredentialError:
+        raise HTTPException(503, "Cloudflare 凭据加密配置不可用") from None
+
+
+@app.post("/api/buckets/{bid}/transformations/enable")
+def enable_bucket_transformations(bid: int, _=Depends(auth)):
+    from cfcredentials import CredentialError, use_credentials
+    from cfprovision import CF
+    with db() as conn:
+        row = conn.execute("SELECT account_id, bucket, public_base_url FROM buckets WHERE id=?", (bid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "桶不存在")
+    account_id = (row['account_id'] or '').strip().lower()
+    try:
+        parsed = urlsplit(row['public_base_url'] or '')
+        host = (parsed.hostname or '').rstrip('.').lower()
+    except ValueError:
+        raise HTTPException(400, "公开域名格式无效") from None
+    if not account_id or parsed.scheme != 'https' or not host or host.endswith('.r2.dev') or parsed.username or parsed.password or parsed.path not in ('', '/'):
+        raise HTTPException(400, "需要有效的账号 ID 和 HTTPS 自定义域名")
+    try:
+        with use_credentials(account_id) as creds:
+            cf = CF(creds['email'] or '', creds['global_api_key'] or '', creds['api_token'] or '')
+            # Verify the hostname is attached to this exact R2 bucket, not merely a matching name.
+            domains = cf._req('GET', f"/accounts/{quote(account_id, safe='')}/r2/buckets/{quote(row['bucket'], safe='')}/domains/custom") or {}
+            if not any((d.get('domain') or '').rstrip('.').lower() == host and d.get('enabled') for d in domains.get('domains', [])):
+                raise HTTPException(400, "该域名未绑定到此桶或未启用")
+            matches = []
+            parts = host.split('.')
+            for index in range(len(parts) - 1):
+                name = '.'.join(parts[index:])
+                zones = cf._req('GET', '/zones?name=' + quote(name, safe='') + '&per_page=50') or []
+                matches += [z for z in zones if (z.get('name') or '').lower().rstrip('.') == name and (z.get('account') or {}).get('id') == account_id]
+            if not matches:
+                raise HTTPException(400, "无法确认此账号下的域名 Zone")
+            best = max(len(z['name']) for z in matches)
+            matches = [z for z in matches if len(z['name']) == best]
+            if len(matches) != 1:
+                raise HTTPException(400, "域名 Zone 不唯一")
+            zone = cf.zone_get(matches[0]['id'])
+            if (zone.get('account') or {}).get('id') != account_id or (zone.get('name') or '').lower().rstrip('.') != matches[0]['name'].lower().rstrip('.') or zone.get('status') != 'active':
+                raise HTTPException(400, "Zone 归属或状态无法确认")
+            result = cf.enable_image_transformations(zone['id']) or {}
+            if result.get('value') != 'on':
+                raise HTTPException(502, "Cloudflare 未确认开启")
+            return {"status": "enabled", "message": "Zone 图片转换已开启，实际可用性仍需验证"}
+    except HTTPException:
+        raise
+    except KeyError:
+        raise HTTPException(400, "请先保存该桶所属账号的 Cloudflare 凭据") from None
+    except CredentialError:
+        raise HTTPException(503, "Cloudflare 凭据加密配置不可用") from None
+    except Exception:
+        raise HTTPException(502, "Cloudflare 请求失败，请检查账号凭据、权限与域名设置") from None
 
 
 @app.post("/api/buckets/provision")

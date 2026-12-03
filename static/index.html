@@ -126,6 +126,7 @@ tbody tr:hover td{background:#f8f9fb}
     <div class="cap">管理</div>
     <a href="#sec-top" class="on"><i class="ic">◈</i><span class="lbl">总览</span></a>
     <a href="#sec-buckets"><i class="ic">▤</i><span class="lbl">存储桶</span></a>
+    <a href="#sec-cf-accounts"><i class="ic">☁</i><span class="lbl">CF 账号</span></a>
     <a href="#sec-import"><i class="ic">⇪</i><span class="lbl">批量导入</span></a>
     <a href="#sec-provision"><i class="ic">⚡</i><span class="lbl">自动开通</span></a>
     <a href="#sec-keys"><i class="ic">⚿</i><span class="lbl">API 密钥</span></a>
@@ -184,6 +185,19 @@ tbody tr:hover td{background:#f8f9fb}
       <tbody id="bucketRows"></tbody>
     </table>
     <div id="connResults" class="hidden" style="margin-top:10px;font-size:12.5px"></div>
+  </div>
+
+  <div class="card" id="sec-cf-accounts">
+    <div class="row between"><h2>Cloudflare 账号 <span class="n">用于手动开启图片转换</span></h2><button class="ghost sm" onclick="loadCfAccounts()">刷新</button></div>
+    <p class="muted" style="margin-bottom:12px">按 Account ID 新增或更新凭据。已有密钥不会回显；更新时留空表示不修改。请填写 API Token，或填写邮箱与 Global API Key。</p>
+    <div class="grid">
+      <label class="f">Account ID<input id="cf_account_id" autocomplete="off"></label>
+      <label class="f">邮箱<input id="cf_email" type="email" autocomplete="off"></label>
+      <label class="f">Global API Key<input id="cf_global_key" type="password" autocomplete="new-password" placeholder="留空不修改"></label>
+      <label class="f">API Token<input id="cf_api_token" type="password" autocomplete="new-password" placeholder="留空不修改"></label>
+    </div>
+    <div class="row" style="margin-bottom:12px"><button id="cfSaveBtn" onclick="saveCfAccount()">保存账号凭据</button><button class="ghost" onclick="clearCfForm()">清空</button><span id="cfAccountResult" role="status"></span></div>
+    <table><thead><tr><th>Account ID</th><th>邮箱</th><th>操作</th></tr></thead><tbody id="cfAccountRows"><tr><td colspan="3" class="muted">加载中…</td></tr></tbody></table>
   </div>
 
   <div class="card" id="sec-form">
@@ -383,7 +397,7 @@ function enter() {
   $('#loginCard').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#sideNav').style.visibility = 'visible';
-  loadBuckets(); loadImages(); loadKeys();
+  loadBuckets(); loadCfAccounts(); loadImages(); loadKeys();
 }
 
 async function loadBuckets() {
@@ -419,11 +433,79 @@ async function loadBuckets() {
       <td class="toolbar">
         <button class="ghost sm" onclick="testOne(${b.id}, this)">测试</button>
         <button class="ghost sm" onclick="statsOne(${b.id}, this)">用量</button>
+        <button class="ghost sm" onclick="enableTransformations(${b.id}, this)">开启转换</button>
         <button class="ghost sm" onclick='editBucket(${JSON.stringify(JSON.stringify(b))})'>编辑</button>
         <button class="ghost sm" onclick="delBucket(${b.id})">删除</button>
       </td></tr>`;
     }).join('') || '<tr><td colspan="10" class="muted" style="text-align:center;padding:22px">还没有桶，先在下方添加第一个 R2 账号的桶</td></tr>';
   } catch (e) { toast(e.message, true); }
+}
+
+function clearCfForm() {
+  ['cf_account_id','cf_email','cf_global_key','cf_api_token'].forEach(id => { $('#'+id).value = ''; });
+}
+async function loadCfAccounts() {
+  const rows = $('#cfAccountRows');
+  try {
+    const data = await api('/api/cf-accounts');
+    const accounts = Array.isArray(data) ? data : data.accounts;
+    if (!Array.isArray(accounts)) throw new Error('账号列表格式无效');
+    rows.replaceChildren();
+    if (!accounts.length) {
+      const tr = rows.insertRow(); const td = tr.insertCell(); td.colSpan = 3; td.className = 'muted'; td.textContent = '暂无 Cloudflare 账号';
+    }
+    accounts.forEach(account => {
+      const tr = rows.insertRow();
+      tr.insertCell().textContent = account.account_id || '-';
+      tr.insertCell().textContent = account.email || '-';
+      const btn = document.createElement('button'); btn.className = 'ghost sm'; btn.textContent = '更新凭据';
+      btn.onclick = () => {
+        clearCfForm(); $('#cf_account_id').value = account.account_id || ''; $('#cf_email').value = account.email || '';
+        $('#cf_global_key').focus();
+      };
+      const cell = tr.insertCell(); cell.appendChild(btn);
+      const remove = document.createElement('button'); remove.className = 'ghost sm'; remove.textContent = '删除凭据';
+      remove.onclick = async () => {
+        if (!(await uiConfirm('删除本系统中的账号凭据？这不会撤销 Cloudflare 端的密钥，请另行撤销。', {title:'删除凭据', okText:'删除', danger:true}))) return;
+        try { await api('/api/cf-accounts/' + encodeURIComponent(account.account_id), {method:'DELETE'}); toast('本系统中的凭据已删除'); loadCfAccounts(); }
+        catch (e) { toast(e.message, true); }
+      };
+      cell.appendChild(remove);
+    });
+  } catch (e) {
+    rows.replaceChildren(); const tr = rows.insertRow(); const td = tr.insertCell(); td.colSpan = 3; td.className = 'err'; td.textContent = '加载账号失败：' + e.message;
+  }
+}
+async function saveCfAccount() {
+  const accountId = $('#cf_account_id').value.trim();
+  const email = $('#cf_email').value.trim();
+  const globalKey = $('#cf_global_key').value;
+  const apiToken = $('#cf_api_token').value;
+  if (!accountId) return toast('请填写 Account ID', true);
+  if (!email && !globalKey && !apiToken) return toast('请填写要新增或更新的凭据', true);
+  if (!(await uiConfirm('确认新增或更新账号 <b>' + esc(accountId) + '</b> 的 Cloudflare 凭据？<br>留空的凭据不会提交。', {title:'保存账号凭据', okText:'保存'}))) return;
+  const body = {account_id: accountId};
+  if (email) body.email = email;
+  if (globalKey) body.global_key = globalKey;
+  if (apiToken) body.api_token = apiToken;
+  const btn = $('#cfSaveBtn'), result = $('#cfAccountResult'); btn.disabled = true; result.textContent = '保存中…'; result.className = 'muted';
+  try {
+    const r = await api('/api/cf-accounts', {method:'POST', json:body});
+    if (r && ['failed','error','failure'].includes(String(r.status).toLowerCase())) throw new Error(r.message || '保存失败');
+    clearCfForm(); result.textContent = (r && r.message) || '账号凭据已保存'; result.className = 'okc'; loadCfAccounts();
+  } catch (e) { result.textContent = '保存失败：' + e.message; result.className = 'err'; }
+  finally { btn.disabled = false; }
+}
+async function enableTransformations(id, btn) {
+  if (!(await uiConfirm('确认尝试为桶 #' + esc(id) + ' 开启图片转换？<br>此操作影响整个 Cloudflare Zone；付费计划可能产生费用。', {title:'开启图片转换', okText:'确认开启'}))) return;
+  btn.disabled = true; btn.textContent = '开启中…';
+  try {
+    const r = await api('/api/buckets/' + encodeURIComponent(id) + '/transformations/enable', {method:'POST'});
+    const status = String(r?.status || '').toLowerCase();
+    if (!['enabled','success','ok'].includes(status)) throw new Error(r?.message || '图片转换未开启，请检查账号凭据和权限');
+    toast(r.message || '图片转换已开启');
+  } catch (e) { toast('开启图片转换失败：' + e.message, true); }
+  finally { btn.disabled = false; btn.textContent = '开启转换'; }
 }
 
 async function checkAll() {
@@ -673,7 +755,7 @@ $('#tokenInput').addEventListener('keydown', e => { if (e.key === 'Enter') login
 setInterval(() => { const el = $('#nowTime'); if(el) el.textContent = new Date().toLocaleString('zh-CN', {hour12:false}); }, 1000);
 
 /* 侧边栏高亮：点击立即切换 + 滚动跟随 */
-const secIds = ['sec-top','sec-buckets','sec-import','sec-provision','sec-keys','sec-upload','sec-images'];
+const secIds = ['sec-top','sec-buckets','sec-cf-accounts','sec-import','sec-provision','sec-keys','sec-upload','sec-images'];
 const navA = document.querySelectorAll('.nav a');
 function setNavActive(hash) {
   navA.forEach(a => a.classList.toggle('on', a.getAttribute('href') === hash));

@@ -20,8 +20,8 @@ class CFError(Exception):
 
 
 class CF:
-    def __init__(self, email: str, key: str):
-        self.email, self.key = email.strip(), key.strip()
+    def __init__(self, email: str, key: str, api_token: str = ""):
+        self.email, self.key, self.api_token = email.strip(), key.strip(), api_token.strip()
 
     def _req(self, method: str, path: str, body=None, timeout=30):
         data = json.dumps(body).encode() if body is not None else None
@@ -29,11 +29,10 @@ class CF:
             CF_API + path,
             data=data,
             method=method,
-            headers={
-                "X-Auth-Email": self.email,
-                "X-Auth-Key": self.key,
-                "Content-Type": "application/json",
-            },
+            headers={"Content-Type": "application/json", **(
+                {"X-Auth-Email": self.email, "X-Auth-Key": self.key}
+                if self.key else {"Authorization": f"Bearer {self.api_token}"}
+            )},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
