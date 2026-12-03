@@ -586,31 +586,12 @@ async function uploadFiles(files) {
       const res = await fetch('/upload?_=' + Date.now(), {method: 'POST', headers: {'Authorization': 'Bearer ' + TOKEN}, body: fd});
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
-      box.innerHTML = `<img src="${esc(thumbnailUrl(data.url, data.short_url))}" data-original="${esc(data.short_url)}" style="max-height:44px;border-radius:6px" onerror="previewFallback(this)">
-        <div style="flex:1;min-width:220px"><div>${esc(data.filename)} → <b>${esc(data.bucket)}</b></div>
+      box.innerHTML = `<div style="flex:1;min-width:220px"><div>${esc(data.filename)} → <b>${esc(data.bucket)}</b></div>
         <a href="${data.short_url}" target="_blank">${esc(data.short_url)}</a></div>
         <button class="sm" onclick="copyText('${data.url}')">复制直链</button>
         <button class="sm" onclick="copyText('${data.short_url}')">复制短链</button>`;
       loadImages();
     } catch (e) { box.innerHTML = `<span class="err">✗ ${esc(f.name)}：${esc(e.message)}</span>`; }
-  }
-}
-// Only absolute public image URLs can use Cloudflare's zone transformation interface.
-function thumbnailUrl(original, fallback) {
-  try {
-    const u = new URL(original);
-    if (!/^https?:$/.test(u.protocol) || u.search || u.hash || u.hostname.endsWith('.r2.dev') || u.pathname.startsWith('/cdn-cgi/')) return fallback;
-    return `${u.origin}/cdn-cgi/image/width=200,format=webp${u.pathname}`;
-  } catch (_) { return fallback; }
-}
-function previewFallback(img) {
-  const original = img.dataset.original;
-  if (original && !img.dataset.fallbackAttempted && img.src !== new URL(original, location.href).href) {
-    img.dataset.fallbackAttempted = '1';
-    img.src = original;
-  } else {
-    img.onerror = null;
-    img.style.display = 'none';
   }
 }
 function copyText(t) { navigator.clipboard.writeText(t).then(() => toast('已复制')); }
@@ -619,9 +600,7 @@ async function loadImages() {
   try {
     const r = await api(`/api/images?limit=${IMG_PAGE_SIZE}&offset=${imgPage * IMG_PAGE_SIZE}`);
     $('#imageRows').innerHTML = r.items.map(i => {
-      const url = i.public_base_url ? i.public_base_url + '/' + i.key : `/f/${i.bucket_label}/${i.key}`;
-      const original = '/b/' + i.key;
-      return `<tr><td>${i.id}</td><td><img src="${esc(thumbnailUrl(url, original))}" data-original="${esc(original)}" onerror="previewFallback(this)" loading="lazy" alt="" style="width:44px;height:44px;object-fit:contain;vertical-align:middle;margin-right:8px;border-radius:6px">${esc(i.filename)}</td><td class="muted">${fmtSize(i.size)}</td>
+      return `<tr><td>${i.id}</td><td>${esc(i.filename)}</td><td class="muted">${fmtSize(i.size)}</td>
         <td><b>${esc(i.bucket_label)}</b></td><td class="muted">${esc(i.created_at)}</td>
         <td><a href="/b/${i.key}" target="_blank">/b/${esc(i.key.length > 34 ? i.key.slice(0, 34) + '…' : i.key)}</a></td>
         <td><button class="ghost sm" onclick="delImage(${i.id})">删</button></td></tr>`;
