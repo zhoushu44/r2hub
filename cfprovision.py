@@ -70,6 +70,10 @@ class CF:
     def zone_activation_check(self, zone_id: str):
         return self._req("PUT", f"/zones/{zone_id}/activation_check", {})
 
+    def enable_image_transformations(self, zone_id: str):
+        """Enable the zone URL interface; does not change an Images billing plan."""
+        return self._req("PATCH", f"/zones/{zone_id}/settings/transformations", {"value": "on"})
+
     def zone_wait_active(self, zone_id: str, timeout_s: int = 600, poll_s: int = 10) -> dict:
         """Poll until status == active. Returns the zone dict. Raises CFError on timeout."""
         deadline = time.time() + timeout_s
@@ -195,6 +199,23 @@ def provision(cfg: dict, on_progress=None) -> dict:
             raise
     prog(f"domain {public_host} attached")
 
+    # Zone settings are shared by every hostname in the zone. Only touch the
+    # explicitly selected zone when its ownership and hostname match.
+    try:
+        zone_account = (z.get("account") or {}).get("id")
+        zone_actual = (z.get("name") or "").rstrip(".").lower()
+        host_actual = public_host.rstrip(".").lower()
+        if zone_account != acct or not zone_actual or not (host_actual == zone_actual or host_actual.endswith("." + zone_actual)):
+            raise CFError("无法确认域名所属 Zone 及账号，已跳过图片转换配置")
+        setting = cf.enable_image_transformations(zone_id) or {}
+        if setting.get("value") != "on":
+            raise CFError("Cloudflare 未确认图片转换已开启")
+        image_transformations = {"status": "enabled", "message": "Zone 图片转换接口已开启；实际可用性仍需用图片链接验证"}
+        prog("zone image transformations enabled")
+    except Exception:  # noqa: BLE001 -- optional configuration must not block onboarding
+        image_transformations = {"status": "failed", "message": "图片转换未能自动开启，请检查 Zone 归属、权限和 Cloudflare 设置"}
+        prog("zone image transformations could not be enabled; continuing")
+
     # 4. token -> s3 creds
     s3 = cf.token_create_s3(acct, f"r2hub-{label}")
     prog("account token created, S3 creds derived")
@@ -209,5 +230,6 @@ def provision(cfg: dict, on_progress=None) -> dict:
         "public_base_url": f"https://{public_host}",
         "zone_id": zone_id,
         "zone_name": zone_name,
+        "image_transformations": image_transformations,
         "token_id": s3["token_id"],
     }

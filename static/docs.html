@@ -248,8 +248,18 @@ acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|</code></pre>
   "bucket": "img-acc05",
   "public_base_url": "https://img.acc05.de5.net",
   "zone_id": "ef693aee…",
-  "zone_name": "acc05.de5.net"
+  "zone_name": "acc05.de5.net",
+  "image_transformations": {
+    "status": "enabled",
+    "message": "图片转换已启用"
+  }
 }</code></pre>
+<p>使用 Global API Key 自动开通并取得对应 zone 时，服务端会<b>尽力为该 zone 启用 Cloudflare Image Transformations</b>；启用失败不会阻塞开通。响应中的 <code>image_transformations</code> 为 <code>{status: 'enabled'|'failed', message: ...}</code>：<code>status</code> 表示启用结果，<code>message</code> 提供说明。即使显示已启用，也<b>不保证 Worker 不会覆盖或拦截图片转换请求</b>，请实际测试访问效果。</p>
+<p>通过普通 S3 AK/SK 凭据导入已有桶无法修改 Cloudflare zone 设置；如需图片转换，请自行在对应 zone 的 Cloudflare 控制台启用并检查相关配置。</p>
+<h3>使用图片转换</h3>
+<p>在已启用转换的自定义域名下，将对象路径放在转换路径之后，例如：</p>
+<pre><code>https://img.acc05.de5.net/cdn-cgi/image/width=200,format=webp/对象路径</code></pre>
+<p>该地址请求宽度为 200 像素的 WebP 图片；如果转换请求失败，应用应回退到原图地址 <code>https://img.acc05.de5.net/对象路径</code>。Cloudflare 提供每月 5,000 个不同转换的免费额度；超额计费与限制请以<a href="https://developers.cloudflare.com/images/pricing/" target="_blank" rel="noopener noreferrer">Cloudflare Images 官方定价</a>为准。</p>
 
 <h2 id="upload">方式一：直接上传（简单）</h2>
 <pre><code>curl -X POST http://你的地址:8100/upload \
