@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py db.py s3util.py cfprovision.py cfcredentials.py dnshe.py ./
+COPY main.py db.py s3util.py cfprovision.py cfcredentials.py dnscredentials.py dnshe.py ./
 COPY static ./static
 
 ENV PORT=8100 \

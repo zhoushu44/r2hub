@@ -9,7 +9,7 @@ from typing import Optional
 from urllib.parse import urlsplit, quote
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security.utils import get_authorization_scheme_param
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -99,6 +99,7 @@ class ProvisionIn(BaseModel):
     account_id: str = ""
     dnshe_api_key: str = ""
     dnshe_api_secret: str = ""
+    dnshe_credential_name: str = ""  # use a saved DNSHE credential by name
     root_domain: str = "de5.net"
     zone_name: str = ""
     public_host: str = ""  # custom hostname; default img.{zone}, falls back to {label}.{zone}
@@ -110,6 +111,12 @@ class CloudflareAccountIn(BaseModel):
     email: Optional[str] = None
     global_key: Optional[str] = None
     api_token: Optional[str] = None
+
+
+class DNSHEAccountIn(BaseModel):
+    name: str
+    api_key: Optional[str] = None
+    api_secret: Optional[str] = None
 
 
 class ApiKeyIn(BaseModel):
@@ -508,6 +515,83 @@ def save_cloudflare_account(p: CloudflareAccountIn, _=Depends(auth)):
         raise HTTPException(503, "Cloudflare 凭据加密配置不可用") from None
 
 
+def secret_response(data):
+    return JSONResponse(data, headers={"Cache-Control": "no-store, private", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/api/dnshe-accounts")
+def list_dnshe_accounts(_=Depends(auth)):
+    from dnscredentials import CredentialError, list_credentials
+    try:
+        return secret_response(list_credentials())
+    except CredentialError:
+        raise HTTPException(503, "DNSHE 凭据加密配置不可用") from None
+
+
+@app.post("/api/dnshe-accounts")
+def save_dnshe_account(p: DNSHEAccountIn, _=Depends(auth)):
+    from dnscredentials import CredentialError, get_credentials, upsert, use_credentials
+    name = p.name.strip()
+    if not name or len(name) > 100 or '/' in name:
+        raise HTTPException(400, "名称无效")
+    try:
+        old = get_credentials(name)
+        api_key, api_secret = p.api_key or '', p.api_secret or ''
+        if old and (not api_key or not api_secret):
+            with use_credentials(name) as existing:
+                api_key = api_key or existing['api_key']
+                api_secret = api_secret or existing['api_secret']
+        if not api_key or not api_secret:
+            raise HTTPException(400, "新增 DNSHE 凭据时需要 Key 和 Secret")
+        upsert(name, api_key, api_secret)
+        return {"status": "ok", "message": "DNSHE 凭据已加密保存"}
+    except CredentialError:
+        raise HTTPException(503, "DNSHE 凭据加密配置不可用") from None
+
+
+@app.delete("/api/dnshe-accounts/{name}")
+def delete_dnshe_account(name: str, _=Depends(auth)):
+    from dnscredentials import CredentialError, delete_credentials
+    try:
+        delete_credentials(name)
+        return {"status": "ok"}
+    except CredentialError:
+        raise HTTPException(503, "DNSHE 凭据加密配置不可用") from None
+
+
+@app.post("/api/dnshe-accounts/{name}/reveal")
+def reveal_dnshe_account(name: str, _=Depends(auth)):
+    from dnscredentials import CredentialError, use_credentials
+    try:
+        with use_credentials(name) as values:
+            return secret_response(dict(values))
+    except KeyError:
+        raise HTTPException(404, "DNSHE 账号不存在") from None
+    except CredentialError:
+        raise HTTPException(503, "DNSHE 凭据加密配置不可用") from None
+
+
+@app.post("/api/cf-accounts/{account_id}/reveal")
+def reveal_cloudflare_account(account_id: str, _=Depends(auth)):
+    from cfcredentials import CredentialError, use_credentials
+    try:
+        with use_credentials(account_id.strip().lower()) as values:
+            return secret_response(dict(values))
+    except KeyError:
+        raise HTTPException(404, "账号不存在") from None
+    except CredentialError:
+        raise HTTPException(503, "Cloudflare 凭据加密配置不可用") from None
+
+
+@app.post("/api/buckets/{bid}/credentials/reveal")
+def reveal_bucket_credentials(bid: int, _=Depends(auth)):
+    with db() as conn:
+        row = conn.execute("SELECT account_id, access_key_id, secret_access_key, bucket, endpoint, public_base_url FROM buckets WHERE id=?", (bid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "桶不存在")
+    return secret_response(dict(row))
+
+
 @app.delete("/api/cf-accounts/{account_id}")
 def remove_cloudflare_account(account_id: str, _=Depends(auth)):
     from cfcredentials import CredentialError, delete_credentials
@@ -582,6 +666,17 @@ async def provision_bucket(p: ProvisionIn, _=Depends(auth)):
     with db() as conn:
         if conn.execute("SELECT 1 FROM buckets WHERE label=?", (p.label,)).fetchone():
             raise HTTPException(409, f"名称 {p.label} 已存在")
+
+    # Allow referencing a saved DNSHE credential instead of pasting secrets again.
+    if p.dnshe_credential_name and not (p.dnshe_api_key and p.dnshe_api_secret):
+        from dnscredentials import CredentialError, use_credentials
+        try:
+            with use_credentials(p.dnshe_credential_name.strip()) as saved:
+                p.dnshe_api_key, p.dnshe_api_secret = saved['api_key'], saved['api_secret']
+        except KeyError:
+            raise HTTPException(400, "指定的 DNSHE 凭据不存在") from None
+        except CredentialError:
+            raise HTTPException(503, "DNSHE 凭据加密配置不可用") from None
 
     def run():
         return provision(p.model_dump(), on_progress=lambda m: None)

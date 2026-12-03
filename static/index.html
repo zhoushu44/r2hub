@@ -127,6 +127,7 @@ tbody tr:hover td{background:#f8f9fb}
     <a href="#sec-top" class="on"><i class="ic">◈</i><span class="lbl">总览</span></a>
     <a href="#sec-buckets"><i class="ic">▤</i><span class="lbl">存储桶</span></a>
     <a href="#sec-cf-accounts"><i class="ic">☁</i><span class="lbl">CF 账号</span></a>
+    <a href="#sec-dnshe-accounts"><i class="ic">◇</i><span class="lbl">DNSHE 凭据</span></a>
     <a href="#sec-import"><i class="ic">⇪</i><span class="lbl">批量导入</span></a>
     <a href="#sec-provision"><i class="ic">⚡</i><span class="lbl">自动开通</span></a>
     <a href="#sec-keys"><i class="ic">⚿</i><span class="lbl">API 密钥</span></a>
@@ -200,6 +201,18 @@ tbody tr:hover td{background:#f8f9fb}
     <table><thead><tr><th>Account ID</th><th>邮箱</th><th>操作</th></tr></thead><tbody id="cfAccountRows"><tr><td colspan="3" class="muted">加载中…</td></tr></tbody></table>
   </div>
 
+  <div class="card" id="sec-dnshe-accounts">
+    <div class="row between"><h2>DNSHE 凭据 <span class="n">管理员管理</span></h2><button class="ghost sm" onclick="loadDnsheAccounts()">刷新</button></div>
+    <p class="muted" style="margin-bottom:12px">按名称新增或更新；密钥不会回显，更新时留空保留原值。</p>
+    <div class="grid">
+      <label class="f">名称<input id="dnshe_name" autocomplete="off"></label>
+      <label class="f">API Key<input id="dnshe_key" type="password" autocomplete="new-password" placeholder="留空不修改"></label>
+      <label class="f">API Secret<input id="dnshe_secret" type="password" autocomplete="new-password" placeholder="留空不修改"></label>
+    </div>
+    <div class="row" style="margin-bottom:12px"><button id="dnsheSaveBtn" onclick="saveDnsheAccount()">保存凭据</button><button class="ghost" onclick="clearDnsheForm()">清空</button><span id="dnsheResult" role="status"></span></div>
+    <table><thead><tr><th>名称</th><th>操作</th></tr></thead><tbody id="dnsheAccountRows"><tr><td colspan="2" class="muted">加载中…</td></tr></tbody></table>
+  </div>
+
   <div class="card" id="sec-form">
     <div class="row between" style="margin-bottom:14px">
       <h2 id="editTitle" style="margin-bottom:0">添加桶</h2>
@@ -255,12 +268,14 @@ acc01|账号ID|AccessKey|SecretKey|桶名|https://pub-xxx.r2.dev|巡检分钟'><
     <p class="muted" style="font-size:12.5px;margin-bottom:12px">只给 CF 邮箱 + Global API Key 即可：自动查 Account ID → 建桶 → 建 Account Token → 派生 S3 AK/SK → 入库。<br>
       <b>再加 DNSHE Key/Secret 可连域名一起自动搞定</b>：注册 <code>label.de5.net</code> → NS 委托到 CF → 等激活 → 绑 <code>img.label.de5.net</code>。每个 DNSHE 账号最多 3 个域名。</p>
     <textarea id="provText" rows="5" style="font-family:Consolas,monospace;font-size:12.5px" placeholder='每行一个账号（竖线分隔）：
-label|CF邮箱|GlobalAPIKey|桶名(可空=auto)|DNSHE_Key(可空)|DNSHE_Secret(可空)|域名(可空=label.de5.net)
+label|CF邮箱|GlobalAPIKey|桶名(可空=auto)|DNSHE_Key(可空)|DNSHE_Secret(可空)|域名(可空=label.de5.net)|已存DNSHE凭据名(可空)
 
 例 1（只建桶，域名自己弄）：
 acc03|me@mail.com|cfk_xxxx|img-acc03|||
 例 2（全自动，含域名）：
-acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|'></textarea>
+acc04|me@mail.com|cfk_xxxx||cfsd_xxxx|secretxxxx|
+例 3（复用已保存的 DNSHE 凭据）：
+acc05|me@mail.com|cfk_xxxx||||de5.net|main'></textarea>
     <div class="row" style="margin-top:12px">
       <button id="provBtn" onclick="provisionAll()">开始开通</button>
       <span id="provResult" class="muted" style="font-size:12.5px"></span>
@@ -397,9 +412,11 @@ function enter() {
   $('#loginCard').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#sideNav').style.visibility = 'visible';
-  loadBuckets(); loadCfAccounts(); loadImages(); loadKeys();
+  loadBuckets(); loadCfAccounts(); loadDnsheAccounts(); loadImages(); loadKeys();
 }
 
+let bucketEditCache = new Map();
+function editBucketById(id) { const item = bucketEditCache.get(id); if (item) openEditForm(item); }
 async function loadBuckets() {
   try {
     const list = await api('/api/buckets');
@@ -418,13 +435,14 @@ async function loadBuckets() {
     $('#stFiles').textContent = totalFiles;
     $('#stBad').innerHTML = '<span style="color:' + ((bad || dead) ? 'var(--err)' : 'var(--ok)') + '">' + (bad + dead) + '</span> <small>异常 ' + bad + ' · 停用 ' + dead + '</small>';
 
+    bucketEditCache = new Map(list.map(b => [Number(b.id), b]));
     $('#bucketRows').innerHTML = list.map(b => {
       const ok = b.last_checked ? !/失败|401|403|denied|Signature/i.test(b.last_status) : null;
       return `<tr>
       <td><b>${esc(b.label)}</b></td>
       <td class="muted">${esc(b.account_id_masked) || '-'}</td>
       <td>${esc(b.bucket)}</td>
-      <td>${b.public_base_url ? '<a href="' + esc(b.public_base_url) + '" target="_blank">' + esc(b.public_base_url.replace(/^https?:\/\//, '')) + '</a>' : '<span class="muted">走代理 /f/</span>'}</td>
+      <td>${/^https?:\/\//i.test(b.public_base_url || '') ? '<a rel="noopener noreferrer" href="' + esc(b.public_base_url) + '" target="_blank">' + esc(b.public_base_url.replace(/^https?:\/\//, '')) + '</a>' : '<span class="muted">走代理 /f/</span>'}</td>
       <td>${b.expire_days ? '<span class="badge warn">' + b.expire_days + ' 天</span>' : '<span class="muted">永久</span>'}</td>
       <td>${b.platform_count} 个 · ${fmtSize(b.platform_bytes)}${b.failed_count >= 5 ? ' <span class="badge warn">异常</span>' : ''}</td>
       <td class="muted" style="font-size:11.5px">写 ${(b.ops_month?.class_a || 0).toLocaleString()} / 读 ${(b.ops_month?.class_b || 0).toLocaleString()}</td>
@@ -433,8 +451,9 @@ async function loadBuckets() {
       <td class="toolbar">
         <button class="ghost sm" onclick="testOne(${b.id}, this)">测试</button>
         <button class="ghost sm" onclick="statsOne(${b.id}, this)">用量</button>
+        <button class="ghost sm" onclick="copyBucketCredentials(${Number(b.id)}, this)">复制 S3 凭据</button>
         <button class="ghost sm" onclick="enableTransformations(${b.id}, this)">开启转换</button>
-        <button class="ghost sm" onclick='editBucket(${JSON.stringify(JSON.stringify(b))})'>编辑</button>
+        <button class="ghost sm" onclick="editBucketById(${Number(b.id)})">编辑</button>
         <button class="ghost sm" onclick="delBucket(${b.id})">删除</button>
       </td></tr>`;
     }).join('') || '<tr><td colspan="10" class="muted" style="text-align:center;padding:22px">还没有桶，先在下方添加第一个 R2 账号的桶</td></tr>';
@@ -471,6 +490,8 @@ async function loadCfAccounts() {
         catch (e) { toast(e.message, true); }
       };
       cell.appendChild(remove);
+      const copy = document.createElement('button'); copy.className = 'ghost sm'; copy.textContent = '复制全套';
+      copy.onclick = () => copyCfCredentials(account.account_id, copy); cell.appendChild(copy);
     });
   } catch (e) {
     rows.replaceChildren(); const tr = rows.insertRow(); const td = tr.insertCell(); td.colSpan = 3; td.className = 'err'; td.textContent = '加载账号失败：' + e.message;
@@ -494,6 +515,69 @@ async function saveCfAccount() {
     if (r && ['failed','error','failure'].includes(String(r.status).toLowerCase())) throw new Error(r.message || '保存失败');
     clearCfForm(); result.textContent = (r && r.message) || '账号凭据已保存'; result.className = 'okc'; loadCfAccounts();
   } catch (e) { result.textContent = '保存失败：' + e.message; result.className = 'err'; }
+  finally { btn.disabled = false; }
+}
+// 凭据仅在请求和剪贴板写入期间存在于内存中，不写入页面、存储或日志。
+async function copyCredentials(path, fields, btn) {
+  if (!navigator.clipboard || !navigator.clipboard.writeText) return toast('剪贴板不可用，请使用 HTTPS 或 localhost 并检查浏览器权限', true);
+  if (!(await uiConfirm('此操作将以管理员权限读取完整凭据并复制到系统剪贴板。剪贴板可能被其他应用读取或同步，请在安全环境操作并及时清空。', {title:'复制敏感凭据', okText:'确认复制', danger:true}))) return;
+  btn.disabled = true;
+  try {
+    const data = await api(path, {method:'POST', cache:'no-store'});
+    if (!data || typeof data !== 'object' || fields.some(key => !(key in data))) throw new Error('invalid response');
+    await navigator.clipboard.writeText(fields.map(key => key + ': ' + String(data[key] ?? '')).join('\n'));
+    toast('凭据已复制，请妥善处理剪贴板');
+  } catch (_) { toast('读取或复制凭据失败，请检查接口和剪贴板权限', true); }
+  finally { btn.disabled = false; }
+}
+function copyCfCredentials(id, btn) {
+  return copyCredentials('/api/cf-accounts/' + encodeURIComponent(id) + '/reveal', ['account_id','email','global_api_key','api_token'], btn);
+}
+function copyBucketCredentials(id, btn) {
+  return copyCredentials('/api/buckets/' + encodeURIComponent(id) + '/credentials/reveal', ['account_id','access_key_id','secret_access_key','bucket','endpoint','public_base_url'], btn);
+}
+function clearDnsheForm() {
+  ['dnshe_name','dnshe_key','dnshe_secret'].forEach(id => { $('#'+id).value = ''; });
+}
+async function loadDnsheAccounts() {
+  const rows = $('#dnsheAccountRows');
+  try {
+    const data = await api('/api/dnshe-accounts', {cache:'no-store'});
+    const accounts = Array.isArray(data) ? data : data.accounts;
+    if (!Array.isArray(accounts)) throw new Error('invalid response');
+    rows.replaceChildren();
+    if (!accounts.length) { const td = rows.insertRow().insertCell(); td.colSpan = 2; td.className = 'muted'; td.textContent = '暂无 DNSHE 凭据'; }
+    accounts.forEach(account => {
+      const name = account.name || '';
+      const tr = rows.insertRow(); tr.insertCell().textContent = name;
+      const cell = tr.insertCell();
+      const edit = document.createElement('button'); edit.className = 'ghost sm'; edit.textContent = '更新凭据';
+      edit.onclick = () => { clearDnsheForm(); $('#dnshe_name').value = name; $('#dnshe_key').focus(); }; cell.appendChild(edit);
+      const copy = document.createElement('button'); copy.className = 'ghost sm'; copy.textContent = '复制全套';
+      copy.onclick = () => copyCredentials('/api/dnshe-accounts/' + encodeURIComponent(name) + '/reveal', ['name','api_key','api_secret'], copy); cell.appendChild(copy);
+      const del = document.createElement('button'); del.className = 'ghost sm'; del.textContent = '删除凭据';
+      del.onclick = async () => {
+        if (!(await uiConfirm('删除本系统中的 DNSHE 凭据？此操作不会撤销服务商端的密钥。', {title:'删除 DNSHE 凭据', okText:'删除', danger:true}))) return;
+        del.disabled = true;
+        try { await api('/api/dnshe-accounts/' + encodeURIComponent(name), {method:'DELETE'}); toast('凭据已删除'); await loadDnsheAccounts(); }
+        catch (_) { toast('删除 DNSHE 凭据失败', true); } finally { del.disabled = false; }
+      }; cell.appendChild(del);
+    });
+  } catch (_) {
+    rows.replaceChildren(); const td = rows.insertRow().insertCell(); td.colSpan = 2; td.className = 'err'; td.textContent = '加载 DNSHE 凭据失败，请检查接口';
+  }
+}
+async function saveDnsheAccount() {
+  const name = $('#dnshe_name').value.trim(), apiKey = $('#dnshe_key').value, apiSecret = $('#dnshe_secret').value;
+  if (!name) return toast('请填写 DNSHE 名称', true);
+  if (!apiKey && !apiSecret) return toast('请填写要新增或更新的凭据', true);
+  if (!(await uiConfirm('确认保存 DNSHE 凭据？空密钥字段保留原值。', {title:'保存 DNSHE 凭据', okText:'保存'}))) return;
+  const btn = $('#dnsheSaveBtn'), result = $('#dnsheResult'); btn.disabled = true; result.textContent = '保存中…'; result.className = 'muted';
+  try {
+    const r = await api('/api/dnshe-accounts', {method:'POST', json:{name, api_key:apiKey, api_secret:apiSecret}, cache:'no-store'});
+    if (r && ['failed','error','failure'].includes(String(r.status).toLowerCase())) throw new Error('save failed');
+    clearDnsheForm(); result.textContent = '凭据已保存'; result.className = 'okc'; await loadDnsheAccounts();
+  } catch (_) { result.textContent = '保存失败，请检查接口和输入'; result.className = 'err'; }
   finally { btn.disabled = false; }
 }
 async function enableTransformations(id, btn) {
@@ -629,7 +713,7 @@ async function provisionAll() {
   const okList = [], failList = [];
   for (const line of lines) {
     const p = line.split('|').map(s => s.trim());
-    const body = {label: p[0], cf_email: p[1], cf_global_key: p[2], bucket: p[3] || '', dnshe_api_key: p[4] || '', dnshe_api_secret: p[5] || '', zone_name: p[6] || ''};
+    const body = {label: p[0], cf_email: p[1], cf_global_key: p[2], bucket: p[3] || '', dnshe_api_key: p[4] || '', dnshe_api_secret: p[5] || '', zone_name: p[6] || '', dnshe_credential_name: p[7] || ''};
     log.textContent += `\n▶ ${p[0]} ${p[4] ? '(含域名)' : ''} …\n`;
     log.scrollTop = log.scrollHeight;
     const t0 = Date.now();
@@ -755,7 +839,7 @@ $('#tokenInput').addEventListener('keydown', e => { if (e.key === 'Enter') login
 setInterval(() => { const el = $('#nowTime'); if(el) el.textContent = new Date().toLocaleString('zh-CN', {hour12:false}); }, 1000);
 
 /* 侧边栏高亮：点击立即切换 + 滚动跟随 */
-const secIds = ['sec-top','sec-buckets','sec-cf-accounts','sec-import','sec-provision','sec-keys','sec-upload','sec-images'];
+const secIds = ['sec-top','sec-buckets','sec-cf-accounts','sec-dnshe-accounts','sec-import','sec-provision','sec-keys','sec-upload','sec-images'];
 const navA = document.querySelectorAll('.nav a');
 function setNavActive(hash) {
   navA.forEach(a => a.classList.toggle('on', a.getAttribute('href') === hash));

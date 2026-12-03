@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS cloudflare_credentials (
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS dns_credentials (
+    name_ref TEXT PRIMARY KEY,
+    name_cipher TEXT NOT NULL,
+    api_key_cipher TEXT NOT NULL,
+    api_secret_cipher TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS op_counters (
     bucket_id INTEGER NOT NULL,
@@ -192,6 +200,14 @@ PG_SCHEMA = [
         email_cipher TEXT NOT NULL,
         global_api_key_cipher TEXT,
         api_token_cipher TEXT,
+        created_at TEXT NOT NULL DEFAULT (now()::text),
+        updated_at TEXT NOT NULL DEFAULT (now()::text)
+    )""",
+    """CREATE TABLE IF NOT EXISTS dns_credentials (
+        name_ref TEXT PRIMARY KEY,
+        name_cipher TEXT NOT NULL,
+        api_key_cipher TEXT NOT NULL,
+        api_secret_cipher TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT (now()::text),
         updated_at TEXT NOT NULL DEFAULT (now()::text)
     )""",
