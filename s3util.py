@@ -116,6 +116,21 @@ def head_bucket(b) -> dict:
     except ClientError as e:
         code = e.response.get("Error", {}).get("Code", "")
         status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+
+        # ★ HeadBucket 的响应没有 body，botocore 解析不出 Error.Code，Code 会退化成状态码
+        #   字符串（R2 上就是 "400"），于是「密钥错」会被当成「连不上」。
+        #   这里补一次带 body 的 ListObjects，把真正的错误码取回来再分类。
+        if status in (400, 401, 403, None) and (not code or str(code).isdigit()):
+            try:
+                make_client(b).list_objects_v2(Bucket=b["bucket"], MaxKeys=1)
+                return {"ok": True, "message": "连接成功"}   # 能列就说明桶是通的
+            except ClientError as e2:
+                c2 = e2.response.get("Error", {}).get("Code", "")
+                s2 = e2.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                return {"ok": False, "message": f"{s2} {c2}"}
+            except Exception as e2:
+                return {"ok": False, "message": str(e2)[:300]}
+
         return {"ok": False, "message": f"{status} {code}"}
     except Exception as e:
         return {"ok": False, "message": str(e)[:300]}

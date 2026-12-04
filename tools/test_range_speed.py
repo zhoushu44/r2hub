@@ -428,6 +428,86 @@ def main_test():
 
     print()
     print("=" * 70)
+    print("5) head_bucket 错误码回捞（HeadBucket 没有 body，得补一次 ListObjects 才认得出密钥错）")
+    print("=" * 70)
+
+    import s3util
+
+    orig_mc = s3util.make_client
+
+    class HeadFail:
+        """只让 head_bucket 失败，list_objects_v2 按配置返回"""
+
+        def __init__(self, head_exc, list_exc=None):
+            self.head_exc = head_exc
+            self.list_exc = list_exc
+            self.calls = []
+
+        def head_bucket(self, Bucket):
+            self.calls.append("head")
+            if isinstance(self.head_exc, Exception):
+                raise self.head_exc
+            return {}
+
+        def list_objects_v2(self, Bucket, MaxKeys=1):
+            self.calls.append("list")
+            if self.list_exc:
+                raise self.list_exc
+            return {"Contents": []}
+
+    def cerr(status, code):
+        return ClientError(
+            {"Error": {"Code": code, "Message": "x"}, "ResponseMetadata": {"HTTPStatusCode": status}},
+            "Op",
+        )
+
+    # 5.1 正常
+    okc = HeadFail(None)
+    s3util.make_client = lambda r_: okc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("head_bucket 成功 → ok=True", r["ok"] is True and r["message"] == "连接成功", r)
+
+    # 5.2 ★ R2 上密钥错：HeadBucket 只给 400/Code="400"（无 body），补 ListObjects 拿真实错误码
+    fc = HeadFail(cerr(400, "400"), cerr(403, "InvalidAccessKeyId"))
+    s3util.make_client = lambda r_: fc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("★ HeadBucket 400 无 body → 回捞真实错误码", "InvalidAccessKeyId" in r["message"], r["message"])
+    check("  回捞确实走了 ListObjects", fc.calls == ["head", "list"], fc.calls)
+    check("  main 判定为鉴权失败", main._is_auth_error(r["message"]) is True, r["message"])
+    check("  老的 '400 400' 被判成非鉴权（这就是 bug 本身）",
+          main._is_auth_error("400 400") is False, "400 400")
+
+    # 5.3 head 失败但 list 能过 → 桶其实是通的，别误判
+    lc = HeadFail(cerr(400, "400"), None)
+    s3util.make_client = lambda r_: lc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("head 失败但 list 通 → ok=True（不误判）", r["ok"] is True, r)
+
+    # 5.4 明确的 AccessDenied 不做多余请求
+    adc = HeadFail(cerr(403, "AccessDenied"))
+    s3util.make_client = lambda r_: adc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("403 AccessDenied → 不额外请求", adc.calls == ["head"], adc.calls)
+    check("  直接判为鉴权失败", main._is_auth_error(r["message"]) is True, r["message"])
+
+    # 5.5 网络层异常（非 ClientError）原样透出
+    nc = HeadFail(ConnectionError("conn refused"))
+    s3util.make_client = lambda r_: nc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("连接异常 → ok=False 且带原因", r["ok"] is False and "conn refused" in r["message"], r)
+    check("  不算鉴权失败", main._is_auth_error(r["message"]) is False, r["message"])
+
+    # 5.6 桶不存在：回捞到 NoSuchBucket，不能算鉴权失败
+    nbc = HeadFail(cerr(400, "400"), cerr(404, "NoSuchBucket"))
+    s3util.make_client = lambda r_: nbc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("桶不存在 → NoSuchBucket 透出", "NoSuchBucket" in r["message"], r["message"])
+    check("  不算鉴权失败", main._is_auth_error(r["message"]) is False, r["message"])
+
+    s3util.make_client = orig_mc
+
+    print()
+    print("=" * 70)
     print(f"结果: {len(PASS)} 通过 / {len(FAIL)} 失败")
     if FAIL:
         print("失败项:")
