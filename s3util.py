@@ -161,7 +161,13 @@ def gen_key(filename: str, content_type: str) -> str:
 
 def get_candidates(conn, explicit: Optional[str] = None):
     """Bucket rotation. Auto mode skips over-quota (class A/B) and over-capacity buckets;
-    explicit mode returns the requested bucket regardless (operator's call)."""
+    explicit mode returns the requested bucket regardless (operator's call).
+
+    注意：这里**不按实测速度排序**。
+    实测（10 轮交叉取样）各桶下载速度中位数差 0.8%，而组内抖动 16~24%，
+    信噪比 0.08 —— 排序只会把噪声当信号、破坏轮询均摊。
+    速度仅用于后台展示与「坏桶」诊断，不参与选路。
+    """
     rows = conn.execute(
         """SELECT b.*, COALESCE((SELECT SUM(size) FROM images WHERE bucket_id=b.id),0) AS used
            FROM buckets b WHERE b.enabled=1 ORDER BY b.failed_count, b.id"""

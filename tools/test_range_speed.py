@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""
+r2hub 三处改动验证：
+  1) /f/ 与 /b/ 的 Range 断点续传（206 / 416 / HEAD / Accept-Ranges）
+  2) 健康检查的测速探针 speed_probe()
+  3) 选桶的「慢桶二值闸」（不按速度排名，因为实测速度不可区分）
+
+用 假 S3 客户端 + 真 SQLite，无需任何云端凭证即可跑。
+    python tools/test_range_speed.py
+"""
+import os
+import re
+import sys
+import time
+import sqlite3
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TMP = tempfile.mkdtemp(prefix="r2hub_test_")
+os.environ.setdefault("ADMIN_TOKEN", "test-token")
+os.environ["DB_PATH"] = os.path.join(TMP, "test.db")
+os.environ["DATABASE_URL"] = ""
+sys.path.insert(0, ROOT)
+
+import main  # noqa: E402
+from db import db  # noqa: E402
+from s3util import get_candidates  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+# ---------------- 测试数据 ----------------
+DATA = bytes((i * 37 + 11) % 256 for i in range(500000))   # 500000 字节，确定性内容
+SIZE = len(DATA)
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, extra=""):
+    if cond:
+        PASS.append(name)
+        print(f"  ✅ {name}")
+    else:
+        FAIL.append(name)
+        print(f"  ❌ {name}  {extra}")
+
+
+class FakeBody:
+    def __init__(self, b):
+        self._b = b
+
+    def read(self):
+        return self._b
+
+    def iter_chunks(self, n):
+        for i in range(0, len(self._b), n):
+            yield self._b[i : i + n]
+
+
+class FakeS3:
+    """最小可用的 R2/S3 替身，正确实现 Range 语义"""
+
+    def __init__(self, content, delay=0.0, fail_code=None, keys=("ok.png",)):
+        self.content = content
+        self.delay = delay
+        self.fail_code = fail_code
+        self.keys = set(keys)
+        self.calls = []
+
+    def get_object(self, Bucket, Key, Range=None):
+        self.calls.append({"Bucket": Bucket, "Key": Key, "Range": Range})
+        if self.fail_code:
+            raise ClientError({"Error": {"Code": self.fail_code, "Message": "boom"}}, "GetObject")
+        if Key not in self.keys:
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+        if self.delay:
+            time.sleep(self.delay)
+
+        body = self.content
+        resp = {
+            "Body": FakeBody(body),
+            "ContentLength": len(body),
+            "ContentType": "image/png",
+            "ETag": '"abcdef123456"',
+        }
+        if Range:
+            m = re.match(r"bytes=(\d*)-(\d*)$", Range.strip())
+            if not m:
+                raise ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject")
+            s, e = m.group(1), m.group(2)
+            if s == "":
+                n = int(e or 0)
+                start = max(len(body) - n, 0)
+                end = len(body) - 1
+            else:
+                start = int(s)
+                end = int(e) if e else len(body) - 1
+                if start >= len(body):
+                    raise ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject")
+                end = min(end, len(body) - 1)
+            chunk = body[start : end + 1]
+            resp.update(
+                Body=FakeBody(chunk),
+                ContentLength=len(chunk),
+                ContentRange=f"bytes {start}-{end}/{len(body)}",
+            )
+        return resp
+
+
+def seed_bucket(label="test", pub="", speeds=(0, 20, 300)):
+    """建桶 + 一张图，便于 /b/ 与选桶测试"""
+    with db() as conn:
+        ids = []
+        for i, sp in enumerate(speeds, start=1):
+            lb = label if i == 1 else f"{label}{i}"
+            conn.execute(
+                """INSERT OR REPLACE INTO buckets
+                   (label, account_id, access_key_id, secret_access_key, bucket,
+                    endpoint, public_base_url, path_style, enabled, last_speed_kbps)
+                   VALUES (?,?,?,?,?,?,?,?,1,?)""",
+                (lb, "acc", "AK", "SK", f"bucket-{lb}", "", pub if i == 1 else "", 1, sp),
+            )
+            row = conn.execute("SELECT id FROM buckets WHERE label=?", (lb,)).fetchone()
+            ids.append(row["id"])
+        conn.execute(
+            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES (?,?,?,?,?)",
+            (ids[0], "ok.png", "ok.png", SIZE, "image/png"),
+        )
+    return ids
+
+
+def main_test():
+    print("=" * 70)
+    print("1) Range / 断点续传（/f/ 与 /b/）")
+    print("=" * 70)
+
+    ids = seed_bucket(pub="")          # 不设 public_base_url → /b/ 走流式分支
+    fake = FakeS3(DATA)
+    main.make_client = lambda row: fake
+    c = TestClient(main.app)
+
+    # 1.1 全量
+    r = c.get("/f/test/ok.png")
+    check("GET 全量 → 200", r.status_code == 200, r.status_code)
+    check("  body 完整", r.content == DATA, f"len={len(r.content)}")
+    check("  Accept-Ranges: bytes", r.headers.get("accept-ranges") == "bytes", r.headers.get("accept-ranges"))
+    check("  Content-Length 正确", r.headers.get("content-length") == str(SIZE), r.headers.get("content-length"))
+    check("  Cache-Control = 1年 immutable", r.headers.get("cache-control") == main.IMMUTABLE_CACHE, r.headers.get("cache-control"))
+    check("  带 ETag", r.headers.get("etag") == '"abcdef123456"', r.headers.get("etag"))
+    check("  全量时无 Content-Range", "content-range" not in r.headers, r.headers.get("content-range"))
+
+    # 1.2 Range 0-1023
+    r = c.get("/f/test/ok.png", headers={"Range": "bytes=0-1023"})
+    check("GET Range 0-1023 → 206", r.status_code == 206, r.status_code)
+    check("  只有 1024 字节", len(r.content) == 1024, len(r.content))
+    check("  Content-Range 正确", r.headers.get("content-range") == f"bytes 0-1023/{SIZE}", r.headers.get("content-range"))
+    check("  内容切片正确", r.content == DATA[:1024], "内容不匹配")
+
+    # 1.3 开放式 Range
+    r = c.get("/f/test/ok.png", headers={"Range": "bytes=490000-"})
+    check("GET Range 490000- → 206", r.status_code == 206, r.status_code)
+    check("  尾部内容正确", r.content == DATA[490000:], f"len={len(r.content)}")
+
+    # 1.4 后缀 Range
+    r = c.get("/f/test/ok.png", headers={"Range": "bytes=-500"})
+    check("GET Range -500（后缀）→ 206", r.status_code == 206, r.status_code)
+    check("  末 500 字节正确", r.content == DATA[-500:], f"len={len(r.content)}")
+
+    # 1.5 HEAD
+    r = c.head("/f/test/ok.png")
+    check("HEAD → 200", r.status_code == 200, r.status_code)
+    check("  HEAD 无 body", r.content == b"", len(r.content))
+    check("  HEAD 带 Content-Length", r.headers.get("content-length") == str(SIZE), r.headers.get("content-length"))
+    r = c.head("/f/test/ok.png", headers={"Range": "bytes=0-1023"})
+    check("HEAD + Range → 206", r.status_code == 206, r.status_code)
+    check("  HEAD + Range 带 Content-Range", r.headers.get("content-range") == f"bytes 0-1023/{SIZE}", r.headers.get("content-range"))
+
+    # 1.6 越界 → 416
+    r = c.get("/f/test/ok.png", headers={"Range": f"bytes={SIZE + 9999}-"})
+    check("越界 Range → 416", r.status_code == 416, r.status_code)
+
+    # 1.7 不存在 → 404
+    r = c.get("/f/test/missing.png")
+    check("不存在的 key → 404", r.status_code == 404, r.status_code)
+
+    # 1.8 ★ 真实续传场景：下 300000 断掉，再从 300000 续
+    part1 = c.get("/f/test/ok.png", headers={"Range": f"bytes=0-299999"}).content
+    part2 = c.get("/f/test/ok.png", headers={"Range": f"bytes=300000-"}).content
+    check("★ 断点续传拼接 == 原图", part1 + part2 == DATA,
+          f"{len(part1)}+{len(part2)} vs {SIZE}")
+
+    # 1.9 /b/ 短链（无 public_base_url 时走同一流式分支）
+    r = c.get("/b/ok.png", headers={"Range": "bytes=1000-1999"})
+    check("/b/ 也支持 Range → 206", r.status_code == 206, r.status_code)
+    check("  /b/ 切片正确", r.content == DATA[1000:2000], f"len={len(r.content)}")
+
+    # 1.10 一次 Range 请求只打一次 R2（不该重复拉取）
+    fake.calls.clear()
+    c.get("/f/test/ok.png", headers={"Range": "bytes=0-99"})
+    check("Range 请求只调 1 次 get_object", len(fake.calls) == 1, len(fake.calls))
+    check("  Range 已透传给 R2", fake.calls and fake.calls[0]["Range"] == "bytes=0-99",
+          fake.calls[0]["Range"] if fake.calls else None)
+
+    print()
+    print("=" * 70)
+    print("2) 测速探针 speed_probe()")
+    print("=" * 70)
+
+    with db() as conn:
+        row = conn.execute("SELECT * FROM buckets WHERE label='test'").fetchone()
+
+    # 2.1 正常测速
+    fast = FakeS3(DATA, delay=0.0)
+    main.make_client = lambda r_: fast
+    p = main.speed_probe(row)
+    check("探针返回 kbps > 0", p["kbps"] > 0, p)
+    check("探针返回 ttfb_ms >= 0", p["ttfb_ms"] >= 0, p)
+    check("探针 message 含 KB/s", "KB/s" in p["message"], p["message"])
+    check("探针只读 1 次且带 Range", len(fast.calls) == 1 and fast.calls[0]["Range"] is not None, fast.calls)
+    check("探针 Range 大小 = SPEED_PROBE_BYTES",
+          fast.calls[0]["Range"] == f"bytes=0-{main.SPEED_PROBE_BYTES - 1}", fast.calls[0]["Range"])
+
+    # 2.2 慢桶 → 打 ⚠️ 标记
+    slow = FakeS3(DATA, delay=0.6)          # 256KB / 0.6s ≈ 427KB/s? 不够慢
+    main.make_client = lambda r_: FakeS3(DATA, delay=1.2)   # ≈ 213KB/s
+    old_min = main.SPEED_MIN_KBPS
+    main.SPEED_MIN_KBPS = 1000.0            # 人为抬高阈值以触发标记
+    p = main.speed_probe(row)
+    check("慢于阈值 → message 带 ⚠️", "⚠️" in p["message"], p["message"])
+    main.SPEED_MIN_KBPS = old_min
+
+    # 2.3 无对象可测
+    with db() as conn:
+        empty = conn.execute("SELECT id FROM buckets WHERE label='test2'").fetchone()
+    if empty:
+        erow = dict(conn_row=0)
+        with db() as conn:
+            erow = conn.execute("SELECT * FROM buckets WHERE label='test2'").fetchone()
+        p = main.speed_probe(erow)
+        check("桶内无图片 → 「无对象可测」", "无对象可测" in p["message"], p["message"])
+
+    # 2.4 S3 报错 → 测速失败但不抛异常
+    main.make_client = lambda r_: FakeS3(DATA, fail_code="AccessDenied")
+    p = main.speed_probe(row)
+    check("S3 报错 → 返回「测速失败」而不抛异常", "测速失败" in p["message"], p["message"])
+    check("  kbps 归零", p["kbps"] == 0, p["kbps"])
+
+    print()
+    print("=" * 70)
+    print("3) 选桶：确认速度不参与选路（已按实测数据移除排序）")
+    print("=" * 70)
+
+    with db() as conn:
+        # 人为制造极端速度差：id1=500(快) id2=1(极慢) id3=300(正常)
+        conn.execute("UPDATE buckets SET last_speed_kbps=500 WHERE label='test'")
+        conn.execute("UPDATE buckets SET last_speed_kbps=1   WHERE label='test2'")
+        conn.execute("UPDATE buckets SET last_speed_kbps=300 WHERE label='test3'")
+        rows = conn.execute("SELECT id,label,last_speed_kbps FROM buckets ORDER BY id").fetchall()
+        print("  桶配置: " + ", ".join(f"{r['label']}(id={r['id']},speed={r['last_speed_kbps']})" for r in rows))
+        cands = get_candidates(conn)
+    labels = [r["label"] for r in cands]
+    print(f"  选桶顺序: {labels}")
+    check("★ 选桶顺序 = 纯 id 顺序（速度完全不参与）", labels == ["test", "test2", "test3"], labels)
+    check("  极慢桶(id2, 1KB/s) 没有被踢到最后", labels.index("test2") == 1, labels)
+
+    with db() as conn:
+        one = get_candidates(conn, explicit="test2")
+    check("explicit 指定桶仍按指定返回", len(one) == 1 and one[0]["label"] == "test2", [r["label"] for r in one])
+
+    print()
+    print("=" * 70)
+    print("4) 坏桶分级 + 后台展示（/api/buckets）")
+    print("=" * 70)
+
+    c2 = TestClient(main.app)
+    H = {"Authorization": "Bearer " + os.environ["ADMIN_TOKEN"]}
+
+    def set_bucket(label, **kw):
+        sets = ", ".join(f"{k}=?" for k in kw)
+        with db() as conn:
+            conn.execute(f"UPDATE buckets SET {sets} WHERE label=?", (*kw.values(), label))
+
+    # 4.1 正常
+    set_bucket("test", enabled=1, failed_count=0, last_checked="2026-12-04 15:00:00",
+               last_status="ok", last_speed_kbps=340, last_health="ok")
+    # 4.2 鉴权失败
+    set_bucket("test2", enabled=1, failed_count=1, last_checked="2026-12-04 15:00:00",
+               last_status="401 Unauthorized", last_speed_kbps=0, last_health="auth")
+    # 4.3 能连不能下
+    set_bucket("test3", enabled=1, failed_count=0, last_checked="2026-12-04 15:00:00",
+               last_status="ok | 测速失败: timeout", last_speed_kbps=0, last_health="probe_failed")
+
+    r = c2.get("/api/buckets", headers=H)
+    check("GET /api/buckets → 200", r.status_code == 200, r.status_code)
+    data = {b["label"]: b for b in r.json()}
+    check("返回 3 个桶", len(data) == 3, list(data))
+    check("正常桶 health=ok", data["test"]["health"] == "ok", data["test"]["health"])
+    check("鉴权失败桶 health=auth", data["test2"]["health"] == "auth", data["test2"]["health"])
+    check("能连不能下 health=probe_failed", data["test3"]["health"] == "probe_failed", data["test3"]["health"])
+    check("broken 标记正确（只有坏的为 true）",
+          [k for k, v in data.items() if v["broken"]] == ["test2", "test3"],
+          [k for k, v in data.items() if v["broken"]])
+    check("带中文标签", data["test2"]["health_label"] == "鉴权失败", data["test2"]["health_label"])
+    check("带速度字段（供展示）", data["test"]["last_speed_kbps"] == 340, data["test"]["last_speed_kbps"])
+    check("severity 可排序（鉴权失败最靠前）",
+          data["test2"]["severity"] < data["test"]["severity"], "severity 顺序不对")
+
+    # 4.4 停用桶：显示「已停用（原因）」
+    set_bucket("test2", enabled=0)
+    data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
+    check("停用桶 health=disabled", data["test2"]["health"] == "disabled", data["test2"]["health"])
+    check("停用桶带停用原因", data["test2"]["health_reason"] == "鉴权失败", data["test2"]["health_reason"])
+    check("停用桶不算 broken", data["test2"]["broken"] is False, data["test2"]["broken"])
+
+    # 4.5 老数据兜底：没写过 last_health 也能推断出结论
+    set_bucket("test3", enabled=1, last_health="", last_status="ok | 0KB/s · 首字节5ms ⚠️慢(<100)",
+               last_speed_kbps=30)
+    data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
+    check("老数据(speed=30, 无 last_health) → 推断为 slow", data["test3"]["health"] == "slow",
+          data["test3"]["health"])
+
+    set_bucket("test", enabled=1, last_health="", last_status="", last_checked="", last_speed_kbps=0)
+    data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
+    check("从未巡检过的桶 → unknown", data["test"]["health"] == "unknown", data["test"]["health"])
+
+    print()
+    print("=" * 70)
+    print(f"结果: {len(PASS)} 通过 / {len(FAIL)} 失败")
+    if FAIL:
+        print("失败项:")
+        for f in FAIL:
+            print("  -", f)
+    print("=" * 70)
+    return 0 if not FAIL else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main_test())

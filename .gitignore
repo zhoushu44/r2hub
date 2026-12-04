@@ -22,3 +22,8 @@ big.bin
 .cf-cdp-profile/
 artifacts/
 *.local.db
+
+# 测速/基准产物
+bench_result.json
+*.part
+

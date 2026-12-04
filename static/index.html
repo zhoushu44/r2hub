@@ -181,8 +181,9 @@ tbody tr:hover td{background:#f8f9fb}
         <button class="ghost sm" onclick="loadBuckets()">刷新</button>
       </div>
     </div>
+    <div id="bucketAlerts" class="hidden" style="margin:0 0 12px"></div>
     <table>
-      <thead><tr><th>名称</th><th>账号尾号</th><th>桶名</th><th>公开域名</th><th>图片时效</th><th>平台文件</th><th>本月操作(写/读)</th><th>巡检</th><th>状态</th><th>操作</th></tr></thead>
+      <thead><tr><th>名称</th><th>账号尾号</th><th>桶名</th><th>公开域名</th><th>图片时效</th><th>平台文件</th><th>本月操作(写/读)</th><th>健康</th><th>巡检</th><th>状态</th><th>操作</th></tr></thead>
       <tbody id="bucketRows"></tbody>
     </table>
     <div id="connResults" class="hidden" style="margin-top:10px;font-size:12.5px"></div>
@@ -426,6 +427,7 @@ async function loadBuckets() {
     const capTotal = enabled.length * MAX_GB * 1024 * 1024 * 1024;
     const pct = capTotal ? Math.min(100, usedTotal / capTotal * 100) : 0;
     const dead = list.filter(b => !b.enabled).length;
+    const broken = list.filter(b => b.broken);
     const bad = list.filter(b => b.failed_count >= 5).length;
     const totalFiles = list.reduce((s, b) => s + (b.platform_count || 0), 0);
 
@@ -433,21 +435,43 @@ async function loadBuckets() {
     $('#stUsage').innerHTML = fmtSize(usedTotal) + ' <small>/ ' + fmtSize(capTotal) + '</small>';
     $('#stBar').style.width = pct.toFixed(1) + '%';
     $('#stFiles').textContent = totalFiles;
-    $('#stBad').innerHTML = '<span style="color:' + ((bad || dead) ? 'var(--err)' : 'var(--ok)') + '">' + (bad + dead) + '</span> <small>异常 ' + bad + ' · 停用 ' + dead + '</small>';
+    $('#stBad').innerHTML = '<span style="color:' + ((broken.length || dead) ? 'var(--err)' : 'var(--ok)') + '">' + (broken.length + dead) + '</span> <small>故障 ' + broken.length + ' · 停用 ' + dead + '</small>';
+
+    // 真正坏掉的桶单独置顶告警，不用逐行扫
+    const alertBox = $('#bucketAlerts');
+    if (broken.length) {
+      alertBox.classList.remove('hidden');
+      alertBox.innerHTML = '<div style="border:1px solid var(--err);border-radius:8px;padding:10px 12px;background:rgba(255,80,80,.06)">'
+        + '<b style="color:var(--err)">⚠ ' + broken.length + ' 个桶已故障，上传会自动跳过它们</b>'
+        + '<div style="margin-top:6px;font-size:12.5px;line-height:1.9">'
+        + broken.map(b => '<div><b>' + esc(b.label) + '</b> · <span style="color:var(--err)">' + esc(b.health_label) + '</span>'
+            + (b.last_speed_kbps > 0 ? ' · ' + b.last_speed_kbps.toFixed(0) + 'KB/s' : '')
+            + (b.last_checked ? ' · ' + esc(b.last_checked.slice(5, 16)) : '')
+            + (b.last_status ? '<br><span class="muted" style="font-size:11.5px">' + esc(b.last_status.slice(0, 120)) + '</span>' : '')
+            + '</div>').join('')
+        + '</div></div>';
+    } else {
+      alertBox.classList.add('hidden');
+      alertBox.innerHTML = '';
+    }
 
     bucketEditCache = new Map(list.map(b => [Number(b.id), b]));
     $('#bucketRows').innerHTML = list.map(b => {
       const ok = b.last_checked ? !/失败|401|403|denied|Signature/i.test(b.last_status) : null;
-      return `<tr>
+      const h = b.health_label || '未检查';
+      const cls = b.health_cls || 'muted';
+      const speedTxt = b.last_speed_kbps > 0 ? b.last_speed_kbps.toFixed(0) + 'KB/s' : '';
+      return `<tr${b.broken ? ' style="background:rgba(255,80,80,.05)"' : ''}>
       <td><b>${esc(b.label)}</b></td>
       <td class="muted">${esc(b.account_id_masked) || '-'}</td>
       <td>${esc(b.bucket)}</td>
       <td>${/^https?:\/\//i.test(b.public_base_url || '') ? '<a rel="noopener noreferrer" href="' + esc(b.public_base_url) + '" target="_blank">' + esc(b.public_base_url.replace(/^https?:\/\//, '')) + '</a>' : '<span class="muted">走代理 /f/</span>'}</td>
       <td>${b.expire_days ? '<span class="badge warn">' + b.expire_days + ' 天</span>' : '<span class="muted">永久</span>'}</td>
-      <td>${b.platform_count} 个 · ${fmtSize(b.platform_bytes)}${b.failed_count >= 5 ? ' <span class="badge warn">异常</span>' : ''}</td>
+      <td>${b.platform_count} 个 · ${fmtSize(b.platform_bytes)}${b.failed_count >= 5 ? ' <span class="badge warn">连续失败</span>' : ''}</td>
       <td class="muted" style="font-size:11.5px">写 ${(b.ops_month?.class_a || 0).toLocaleString()} / 读 ${(b.ops_month?.class_b || 0).toLocaleString()}</td>
+      <td style="font-size:11.5px"><span class="${cls}">${esc(h)}</span>${speedTxt ? '<br><span class="muted" style="font-size:11px">' + speedTxt + '</span>' : ''}</td>
       <td class="muted" style="font-size:11.5px">${b.check_interval_min ? '每 ' + b.check_interval_min + ' 分' : '全局'}<br>${ok === null ? '未检查' : (ok ? '<span class="okc">✓</span> ' : '<span class="err">✗</span> ') + esc((b.last_checked || '').slice(5, 16))}${b.last_status && !ok ? '<br>' + esc(b.last_status.slice(0, 36)) : ''}</td>
-      <td><span class="badge ${b.enabled ? 'on' : 'off'}">${b.enabled ? '启用' : '停用'}</span></td>
+      <td><span class="badge ${b.enabled ? 'on' : 'off'}">${b.enabled ? '启用' : '停用'}</span>${b.health_reason ? '<br><span class="muted" style="font-size:11px">' + esc(b.health_reason) + '</span>' : ''}</td>
       <td class="toolbar">
         <button class="ghost sm" onclick="testOne(${b.id}, this)">测试</button>
         <button class="ghost sm" onclick="statsOne(${b.id}, this)">用量</button>
@@ -456,7 +480,7 @@ async function loadBuckets() {
         <button class="ghost sm" onclick="editBucketById(${Number(b.id)})">编辑</button>
         <button class="ghost sm" onclick="delBucket(${b.id})">删除</button>
       </td></tr>`;
-    }).join('') || '<tr><td colspan="10" class="muted" style="text-align:center;padding:22px">还没有桶，先在下方添加第一个 R2 账号的桶</td></tr>';
+    }).join('') || '<tr><td colspan="11" class="muted" style="text-align:center;padding:22px">还没有桶，先在下方添加第一个 R2 账号的桶</td></tr>';
   } catch (e) { toast(e.message, true); }
 }
 

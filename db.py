@@ -115,6 +115,9 @@ CREATE TABLE IF NOT EXISTS buckets (
     failed_count INTEGER NOT NULL DEFAULT 0,
     last_checked TEXT NOT NULL DEFAULT '',
     last_status TEXT NOT NULL DEFAULT '',
+    last_speed_kbps REAL NOT NULL DEFAULT 0,
+    last_ttfb_ms INTEGER NOT NULL DEFAULT 0,
+    last_health TEXT NOT NULL DEFAULT '',
     check_interval_min INTEGER NOT NULL DEFAULT 0,
     expire_days INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -180,6 +183,9 @@ PG_SCHEMA = [
         failed_count INTEGER NOT NULL DEFAULT 0,
         last_checked TEXT NOT NULL DEFAULT '',
         last_status TEXT NOT NULL DEFAULT '',
+        last_speed_kbps DOUBLE PRECISION NOT NULL DEFAULT 0,
+        last_ttfb_ms INTEGER NOT NULL DEFAULT 0,
+        last_health TEXT NOT NULL DEFAULT '',
         check_interval_min INTEGER NOT NULL DEFAULT 0,
         expire_days INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL DEFAULT (now()::text)
@@ -272,6 +278,12 @@ def init_db():
             conn.execute("ALTER TABLE buckets ADD COLUMN last_checked TEXT NOT NULL DEFAULT ''")
         if "last_status" not in cols:
             conn.execute("ALTER TABLE buckets ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
+        if "last_speed_kbps" not in cols:
+            conn.execute("ALTER TABLE buckets ADD COLUMN last_speed_kbps REAL NOT NULL DEFAULT 0")
+        if "last_ttfb_ms" not in cols:
+            conn.execute("ALTER TABLE buckets ADD COLUMN last_ttfb_ms INTEGER NOT NULL DEFAULT 0")
+        if "last_health" not in cols:
+            conn.execute("ALTER TABLE buckets ADD COLUMN last_health TEXT NOT NULL DEFAULT ''")
         if "check_interval_min" not in cols:
             conn.execute("ALTER TABLE buckets ADD COLUMN check_interval_min INTEGER NOT NULL DEFAULT 0")
         if "expire_days" not in cols:

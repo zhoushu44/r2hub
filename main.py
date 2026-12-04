@@ -9,10 +9,11 @@ from typing import Optional
 from urllib.parse import urlsplit, quote
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security.utils import get_authorization_scheme_param
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from botocore.exceptions import ClientError
 
 from db import db, init_db, insert_returning_id
 from s3util import bucket_stats, direct_url, gen_key, get_candidates, head_bucket, make_client, op_counts_all, op_incr, op_incr_conn
@@ -29,6 +30,28 @@ THREADPOOL_TOKENS = int(os.environ.get("THREADPOOL_TOKENS", "100"))
 # Public entry used when building short_url/proxied_url. When set (e.g. behind nginx),
 # overrides the Host the request arrived with, so returned links work from anywhere.
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").strip().rstrip("/")
+
+# 图片内容不可变（key 随机唯一），可以放心让边缘缓存一年。
+# 不写这个头的话 R2 回默认 max-age=14400(4h)，过期就回源，跨境场景每次都会慢一遍。
+IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
+# 健康检查里的测速探针：只读对象头部 256KB，几乎不耗流量/配额
+SPEED_PROBE_BYTES = int(os.environ.get("SPEED_PROBE_BYTES", str(256 * 1024)))
+SPEED_MIN_KBPS = float(os.environ.get("SPEED_MIN_KBPS", "100"))
+
+# 桶健康分级：只用于「把真正坏掉的桶显示出来」，不参与选路。
+# 排序：越靠前越严重，前端按这个顺序优先展示。
+HEALTH_LEVELS = [
+    ("auth", "鉴权失败", "err"),
+    ("unreachable", "连不上", "err"),
+    ("probe_failed", "能连不能下", "err"),
+    ("slow", "偏慢", "warn"),
+    ("degraded", "有失败记录", "warn"),
+    ("unknown", "未检查", "muted"),
+    ("disabled", "已停用", "muted"),
+    ("ok", "正常", "okc"),
+]
+HEALTH_LABEL = {k: (label, cls) for k, label, cls in HEALTH_LEVELS}
+HEALTH_SEVERITY = {k: i for i, (k, _, _) in enumerate(HEALTH_LEVELS)}
 
 app = FastAPI(title="R2 Hub", docs_url=None, redoc_url=None)
 log = logging.getLogger("uvicorn.error")
@@ -197,9 +220,76 @@ def _persist_test(conn, bid: int, result: dict):
     from datetime import datetime
 
     conn.execute(
-        "UPDATE buckets SET last_checked=?, last_status=? WHERE id=?",
-        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), result["message"], bid),
+        "UPDATE buckets SET last_checked=?, last_status=?, last_speed_kbps=?, last_ttfb_ms=?,"
+        " last_health=? WHERE id=?",
+        (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            result["message"],
+            float(result.get("speed_kbps") or 0),
+            int(result.get("ttfb_ms") or 0),
+            result.get("health") or "",
+            bid,
+        ),
     )
+
+
+def _classify_health(enabled, failed_count: int, last_checked: str, last_status: str,
+                     speed_kbps: float, stored: str = "") -> str:
+    """把桶的原始状态归成一个可展示的结论。
+
+    优先级：停用 > 鉴权失败 > 连不上 > 能连不能下 > 偏慢 > 有失败记录 > 正常。
+    优先用巡检写入的结论；老数据（没写过的）用字段兜底推断，保证历史桶也能显示。
+    """
+    if not enabled:
+        return "disabled"
+    if stored in HEALTH_LABEL:
+        return stored
+    if not (last_checked or "").strip():
+        return "unknown"
+    if _is_auth_error(last_status or ""):
+        return "auth"
+    if failed_count and failed_count > 0:
+        return "degraded"
+    if speed_kbps and speed_kbps > 0:
+        return "slow" if speed_kbps < SPEED_MIN_KBPS else "ok"
+    return "ok"
+
+
+def speed_probe(row) -> dict:
+    """用桶内最近一个对象做 SPEED_PROBE_BYTES 的 Range 读，量真实下载速度。
+
+    只测一次小分片，几乎不耗流量（256KB），代价 = 1 次 Class B。
+    返回 {"kbps": float, "ttfb_ms": int, "message": str}
+    """
+    import time as _t
+
+    with db() as conn:
+        img = conn.execute(
+            "SELECT key FROM images WHERE bucket_id=? ORDER BY id DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+    if not img:
+        return {"kbps": 0.0, "ttfb_ms": 0, "message": "无对象可测"}
+
+    t0 = _t.time()
+    try:
+        obj = make_client(row).get_object(
+            Bucket=row["bucket"],
+            Key=img["key"],
+            Range=f"bytes=0-{SPEED_PROBE_BYTES - 1}",
+        )
+        ttfb_ms = int((_t.time() - t0) * 1000)
+        body = obj["Body"].read()
+        el = max(_t.time() - t0, 1e-6)
+        kbps = len(body) / 1024.0 / el
+        slow = kbps < SPEED_MIN_KBPS
+        return {
+            "kbps": round(kbps, 1),
+            "ttfb_ms": ttfb_ms,
+            "message": f"{kbps:.0f}KB/s · 首字节{ttfb_ms}ms" + (f" ⚠️慢(<{SPEED_MIN_KBPS:.0f})" if slow else ""),
+        }
+    except Exception as e:
+        return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
 
 
 def _check_all_sync(only_due: bool = False) -> list:
@@ -224,6 +314,20 @@ def _check_all_sync(only_due: bool = False) -> list:
                     pass
         result = head_bucket(row)
         op_incr(row["id"], "class_b")  # HeadBucket = Class B
+        if result["ok"]:
+            # 连得上不代表下得动：加一步低流量测速探针
+            probe = speed_probe(row)
+            result["speed_kbps"] = probe["kbps"]
+            result["ttfb_ms"] = probe["ttfb_ms"]
+            result["message"] = f'{result["message"]} | {probe["message"]}'
+            if probe["kbps"] <= 0 and "失败" in probe["message"]:
+                result["health"] = "probe_failed"
+            elif probe["kbps"] < SPEED_MIN_KBPS:
+                result["health"] = "slow"
+            else:
+                result["health"] = "ok"
+        else:
+            result["health"] = "auth" if _is_auth_error(result["message"]) else "unreachable"
         with db() as conn:
             _persist_test(conn, row["id"], result)
             if not result["ok"]:
@@ -366,29 +470,54 @@ def list_buckets(_=Depends(auth)):
                 "SELECT bucket_id, COUNT(*) n FROM images GROUP BY bucket_id"
             ).fetchall()
         }
-    return [
-        {
-            "id": r["id"],
-            "label": r["label"],
-            "account_id_masked": ("*" + r["account_id"][-4:]) if len(r["account_id"]) >= 4 else "",
-            "access_key_id_masked": ("*" + r["access_key_id"][-4:]) if len(r["access_key_id"]) >= 4 else "",
-            "bucket": r["bucket"],
-            "endpoint": r["endpoint"],
-            "public_base_url": r["public_base_url"],
-            "path_style": bool(r["path_style"]),
-            "enabled": bool(r["enabled"]),
-            "created_at": r["created_at"],
-            "failed_count": r["failed_count"],
-            "last_checked": r["last_checked"],
-            "last_status": r["last_status"],
-            "check_interval_min": r["check_interval_min"] or 0,
-            "expire_days": r["expire_days"] or 0,
-            "ops_month": ops.get(r["id"], {"class_a": 0, "class_b": 0}),
-            "platform_count": counts.get(r["id"], {}).get("count", 0),
-            "platform_bytes": r["used"],
-        }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        enabled = bool(r["enabled"])
+        stored = r["last_health"] or ""
+        health = _classify_health(
+            enabled,
+            r["failed_count"] or 0,
+            r["last_checked"] or "",
+            r["last_status"] or "",
+            r["last_speed_kbps"] or 0,
+            stored,
+        )
+        label, cls = HEALTH_LABEL.get(health, ("未知", "muted"))
+        # 停用的桶把「为什么停用」单独带出来，前端才能显示 已停用（鉴权失败）
+        reason = ""
+        if health == "disabled" and stored and stored != "ok":
+            reason = HEALTH_LABEL.get(stored, ("", ""))[0]
+        out.append(
+            {
+                "id": r["id"],
+                "label": r["label"],
+                "account_id_masked": ("*" + r["account_id"][-4:]) if len(r["account_id"]) >= 4 else "",
+                "access_key_id_masked": ("*" + r["access_key_id"][-4:]) if len(r["access_key_id"]) >= 4 else "",
+                "bucket": r["bucket"],
+                "endpoint": r["endpoint"],
+                "public_base_url": r["public_base_url"],
+                "path_style": bool(r["path_style"]),
+                "enabled": enabled,
+                "created_at": r["created_at"],
+                "failed_count": r["failed_count"],
+                "last_checked": r["last_checked"],
+                "last_status": r["last_status"],
+                "last_speed_kbps": r["last_speed_kbps"] or 0,
+                "last_ttfb_ms": r["last_ttfb_ms"] or 0,
+                "health": health,
+                "health_label": label,
+                "health_cls": cls,
+                "health_reason": reason,
+                "severity": HEALTH_SEVERITY.get(health, 99),
+                "broken": health in ("auth", "unreachable", "probe_failed"),
+                "check_interval_min": r["check_interval_min"] or 0,
+                "expire_days": r["expire_days"] or 0,
+                "ops_month": ops.get(r["id"], {"class_a": 0, "class_b": 0}),
+                "platform_count": counts.get(r["id"], {}).get("count", 0),
+                "platform_bytes": r["used"],
+            }
+        )
+    return out
 
 
 def _bucket_values(b: BucketIn) -> tuple:
@@ -834,7 +963,7 @@ def _presign_core(filename: str, size: int, content_type: str, bucket_param: Opt
         if target is None:
             raise HTTPException(502, "没有可用容量的桶，请接入新账号")
         key = gen_key(filename, content_type)
-        params: dict = {"Bucket": target["bucket"], "Key": key}
+        params: dict = {"Bucket": target["bucket"], "Key": key, "CacheControl": IMMUTABLE_CACHE}
         if content_type:
             params["ContentType"] = content_type
         try:
@@ -887,7 +1016,13 @@ def _do_upload_sync(
                     continue
             key = gen_key(filename, content_type)
             try:
-                make_client(cand).put_object(Bucket=cand["bucket"], Key=key, Body=data, ContentType=content_type)
+                make_client(cand).put_object(
+                    Bucket=cand["bucket"],
+                    Key=key,
+                    Body=data,
+                    ContentType=content_type,
+                    CacheControl=IMMUTABLE_CACHE,
+                )
                 op_incr_conn(conn, cand["id"], "class_a")  # PutObject = Class A (same txn, no cross-connection)
             except Exception as e:
                 conn.execute("UPDATE buckets SET failed_count=failed_count+1 WHERE id=?", (cand["id"],))
@@ -998,8 +1133,58 @@ def delete_image(image_id: int, _=Depends(auth)):
     return {"ok": True}
 
 
+def _serve_object(row, key: str, request: Request):
+    """把桶内对象流给客户端，完整支持 Range / HEAD / ETag。
+
+    - 透传客户端 Range → R2 返回 206，客户端可断点续传（重试不再从 0 开始）
+    - 无 Range → 200 全量
+    - Range 越界 → 416
+    - 附带 Accept-Ranges / Content-Range / ETag，让浏览器与下载器都能正确续传
+    """
+    params = {"Bucket": row["bucket"], "Key": key}
+    rng = request.headers.get("range")
+    if rng:
+        params["Range"] = rng
+
+    try:
+        obj = make_client(row).get_object(**params)
+        op_incr(row["id"], "class_b")  # GetObject = Class B（边缘 MISS 才会到这里）
+    except ClientError as e:
+        code = (e.response or {}).get("Error", {}).get("Code", "")
+        if code in ("InvalidRange", "416"):
+            raise HTTPException(416, "请求范围超出对象大小")
+        raise HTTPException(404, "对象不存在或不可访问")
+    except Exception:
+        raise HTTPException(404, "对象不存在或不可访问")
+
+    ct = obj.get("ContentType") or mimetypes.guess_type(key)[0] or "application/octet-stream"
+    status = 200
+    headers = {
+        "Cache-Control": IMMUTABLE_CACHE,
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(obj["ContentLength"]),
+    }
+    if obj.get("ContentRange"):
+        headers["Content-Range"] = obj["ContentRange"]
+        status = 206
+    if obj.get("ETag"):
+        headers["ETag"] = obj["ETag"]
+    if obj.get("LastModified"):
+        headers["Last-Modified"] = obj["LastModified"].strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+    if request.method == "HEAD":
+        return Response(status_code=status, media_type=ct, headers=headers)
+
+    return StreamingResponse(
+        obj["Body"].iter_chunks(65536),
+        status_code=status,
+        media_type=ct,
+        headers=headers,
+    )
+
+
 @app.api_route("/b/{key:path}", methods=["GET", "HEAD"])
-def short_link(key: str):
+def short_link(key: str, request: Request):
     with db() as conn:
         row = conn.execute(
             """SELECT i.key AS ikey, b.id AS bid, b.public_base_url AS pub
@@ -1017,42 +1202,18 @@ def short_link(key: str):
         )
     with db() as conn:
         b = conn.execute("SELECT * FROM buckets WHERE id=?", (row["bid"],)).fetchone()
-    try:
-        obj = make_client(b).get_object(Bucket=b["bucket"], Key=row["ikey"])
-        op_incr(b["id"], "class_b")  # GetObject = Class B (edge cache MISS only reaches here)
-    except Exception:
-        raise HTTPException(404, "对象不存在或不可访问")
-    ct = obj.get("ContentType") or mimetypes.guess_type(key)[0] or "application/octet-stream"
-    return StreamingResponse(
-        obj["Body"].iter_chunks(65536),
-        media_type=ct,
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "Content-Length": str(obj["ContentLength"]),
-        },
-    )
+    if not b:
+        raise HTTPException(404, "桶不存在")
+    return _serve_object(b, row["ikey"], request)
 
 
 @app.api_route("/f/{label}/{key:path}", methods=["GET", "HEAD"])
-def fetch(label: str, key: str):
+def fetch(label: str, key: str, request: Request):
     with db() as conn:
         row = conn.execute("SELECT * FROM buckets WHERE label=? OR CAST(id AS TEXT)=?", (label, label)).fetchone()
     if not row:
         raise HTTPException(404, "桶不存在")
-    try:
-        obj = make_client(row).get_object(Bucket=row["bucket"], Key=key)
-        op_incr(row["id"], "class_b")  # GetObject = Class B
-    except Exception:
-        raise HTTPException(404, "对象不存在或不可访问")
-    ct = obj.get("ContentType") or mimetypes.guess_type(key)[0] or "application/octet-stream"
-    return StreamingResponse(
-        obj["Body"].iter_chunks(65536),
-        media_type=ct,
-        headers={
-            "Cache-Control": "public, max-age=31536000, immutable",
-            "Content-Length": str(obj["ContentLength"]),
-        },
-    )
+    return _serve_object(row, key, request)
 
 
 @app.get("/docs")
