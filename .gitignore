@@ -27,3 +27,7 @@ artifacts/
 bench_result.json
 *.part
 
+
+# 本地运维辅助脚本（可能含凭据，勿入库）
+tools/_*
+

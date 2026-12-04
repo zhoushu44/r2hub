@@ -37,6 +37,7 @@ PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").strip().rstrip("/")
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 # 健康检查里的测速探针：只读对象头部 256KB，几乎不耗流量/配额
 SPEED_PROBE_BYTES = int(os.environ.get("SPEED_PROBE_BYTES", str(256 * 1024)))
+SPEED_PROBE_TRIES = int(os.environ.get("SPEED_PROBE_TRIES", "5"))
 SPEED_MIN_KBPS = float(os.environ.get("SPEED_MIN_KBPS", "100"))
 
 # 桶健康分级：只用于「把真正坏掉的桶显示出来」，不参与选路。
@@ -262,40 +263,78 @@ def _classify_health(enabled, failed_count: int, last_checked: str, last_status:
 
 
 def speed_probe(row) -> dict:
-    """用桶内最近一个对象做 SPEED_PROBE_BYTES 的 Range 读，量真实下载速度。
+    """用桶内真实对象做 SPEED_PROBE_BYTES 的 Range 读，量真实下载速度。
 
-    只测一次小分片，几乎不耗流量（256KB），代价 = 1 次 Class B。
+    只测一次小分片，几乎不耗流量（256KB），正常情况代价 = 1 次 Class B。
+
+    ★ 为什么要试多个 key：平台记录和 R2 对象可能不同步（预签名上传失败、
+      外部删对象、过期清理只删了一边），最新那条记录未必真存在。
+      所以最多试 SPEED_PROBE_TRIES 条，全 404 再退回 list_objects_v2 兜底，
+      避免把「记录失效」误判成「桶坏了」。
     返回 {"kbps": float, "ttfb_ms": int, "message": str}
     """
     import time as _t
 
     with db() as conn:
-        img = conn.execute(
-            "SELECT key FROM images WHERE bucket_id=? ORDER BY id DESC LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-    if not img:
-        return {"kbps": 0.0, "ttfb_ms": 0, "message": "无对象可测"}
+        rows = conn.execute(
+            "SELECT key FROM images WHERE bucket_id=? ORDER BY id DESC LIMIT ?",
+            (row["id"], SPEED_PROBE_TRIES),
+        ).fetchall()
 
-    t0 = _t.time()
     try:
-        obj = make_client(row).get_object(
-            Bucket=row["bucket"],
-            Key=img["key"],
-            Range=f"bytes=0-{SPEED_PROBE_BYTES - 1}",
-        )
-        ttfb_ms = int((_t.time() - t0) * 1000)
-        body = obj["Body"].read()
-        el = max(_t.time() - t0, 1e-6)
-        kbps = len(body) / 1024.0 / el
-        slow = kbps < SPEED_MIN_KBPS
-        return {
-            "kbps": round(kbps, 1),
-            "ttfb_ms": ttfb_ms,
-            "message": f"{kbps:.0f}KB/s · 首字节{ttfb_ms}ms" + (f" ⚠️慢(<{SPEED_MIN_KBPS:.0f})" if slow else ""),
-        }
+        cl = make_client(row)
     except Exception as e:
         return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
+
+    rng = f"bytes=0-{SPEED_PROBE_BYTES - 1}"
+    obj, t0, skipped = None, None, 0
+
+    for r in rows:
+        t = _t.time()
+        try:
+            obj = cl.get_object(Bucket=row["bucket"], Key=r["key"], Range=rng)
+            t0 = t
+            break
+        except ClientError as e:
+            code = str((e.response or {}).get("Error", {}).get("Code", ""))
+            if code in ("NoSuchKey", "NotFound", "404"):
+                skipped += 1
+                continue
+            return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
+        except Exception as e:
+            return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
+
+    if obj is None:
+        # 兜底：从 R2 直接列一个真实对象（ListObjects 是 Class A，只在记录失效时才用）
+        try:
+            lst = cl.list_objects_v2(Bucket=row["bucket"], MaxKeys=1)
+            contents = lst.get("Contents") or []
+        except Exception as e:
+            if not rows:
+                return {"kbps": 0.0, "ttfb_ms": 0, "message": "无对象可测"}
+            return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
+        if not contents:
+            return {"kbps": 0.0, "ttfb_ms": 0, "message": "无对象可测"}
+        k = contents[0]["Key"]
+        t0 = _t.time()
+        try:
+            obj = cl.get_object(Bucket=row["bucket"], Key=k, Range=rng)
+        except Exception as e:
+            return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
+
+    ttfb_ms = int((_t.time() - t0) * 1000)
+    body = obj["Body"].read()
+    el = max(_t.time() - t0, 1e-6)
+    kbps = len(body) / 1024.0 / el
+    slow = kbps < SPEED_MIN_KBPS
+    note = f" · 跳过{skipped}个失效记录" if skipped else ""
+    return {
+        "kbps": round(kbps, 1),
+        "ttfb_ms": ttfb_ms,
+        "message": f"{kbps:.0f}KB/s · 首字节{ttfb_ms}ms"
+        + (f" ⚠️慢(<{SPEED_MIN_KBPS:.0f})" if slow else "")
+        + note,
+    }
 
 
 def _check_all_sync(only_due: bool = False) -> list:

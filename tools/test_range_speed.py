@@ -105,6 +105,12 @@ class FakeS3:
             )
         return resp
 
+    def list_objects_v2(self, Bucket, MaxKeys=1, Prefix=None):
+        self.calls.append({"op": "list_objects_v2", "Bucket": Bucket, "MaxKeys": MaxKeys})
+        if self.fail_code:
+            raise ClientError({"Error": {"Code": self.fail_code, "Message": "boom"}}, "ListObjectsV2")
+        return {"Contents": [{"Key": k} for k in sorted(self.keys)][:MaxKeys]}
+
 
 def seed_bucket(label="test", pub="", speeds=(0, 20, 300)):
     """建桶 + 一张图，便于 /b/ 与选桶测试"""
@@ -228,21 +234,69 @@ def main_test():
     check("慢于阈值 → message 带 ⚠️", "⚠️" in p["message"], p["message"])
     main.SPEED_MIN_KBPS = old_min
 
-    # 2.3 无对象可测
+    # 2.3 平台记录为空但 R2 里有对象 → 应走 list_objects_v2 兜底，仍能测出速度
+    #     （语义更新：以前只看 DB 记录，DB 空就报「无对象可测」，会漏掉
+    #       「记录丢了但桶里有图」的情况）
     with db() as conn:
-        empty = conn.execute("SELECT id FROM buckets WHERE label='test2'").fetchone()
-    if empty:
-        erow = dict(conn_row=0)
-        with db() as conn:
-            erow = conn.execute("SELECT * FROM buckets WHERE label='test2'").fetchone()
-        p = main.speed_probe(erow)
-        check("桶内无图片 → 「无对象可测」", "无对象可测" in p["message"], p["message"])
+        conn.execute("DELETE FROM images WHERE bucket_id=(SELECT id FROM buckets WHERE label='test2')")
+        erow = conn.execute("SELECT * FROM buckets WHERE label='test2'").fetchone()
+    main.make_client = lambda r_: FakeS3(DATA, keys=("only-in-r2.png",))
+    p = main.speed_probe(erow)
+    check("DB 无记录但 R2 有对象 → 兜底测出速度", p["kbps"] > 0, p["message"])
 
     # 2.4 S3 报错 → 测速失败但不抛异常
     main.make_client = lambda r_: FakeS3(DATA, fail_code="AccessDenied")
     p = main.speed_probe(row)
     check("S3 报错 → 返回「测速失败」而不抛异常", "测速失败" in p["message"], p["message"])
     check("  kbps 归零", p["kbps"] == 0, p["kbps"])
+
+    # 2.5 ★ 最新记录是失效记录（R2 里没有这个 key）→ 应跳过它继续测，不能误判桶坏
+    #     这正是生产上遇到的情况：DB 里有历史上传失败留下的空记录
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES (?,?,?,?,?)",
+            (row["id"], "ghost-1.png", "ghost-1.png", 1234, "image/png"),
+        )
+        conn.execute(
+            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES (?,?,?,?,?)",
+            (row["id"], "ghost-2.png", "ghost-2.png", 1234, "image/png"),
+        )
+    stale = FakeS3(DATA, keys=("ok.png",))       # R2 里只有 ok.png，ghost-* 都不存在
+    main.make_client = lambda r_: stale
+    p = main.speed_probe(row)
+    check("★ 最新记录失效 → 自动跳过，仍测出速度", p["kbps"] > 0, p["message"])
+    check("  跳过 2 个失效记录并写明", "跳过2个失效记录" in p["message"], p["message"])
+    check("  最终测的是真实存在的 key",
+          [c["Key"] for c in stale.calls if "Key" in c][-1] == "ok.png",
+          [c.get("Key") for c in stale.calls])
+
+    # 2.6 记录全失效 → 退回 list_objects_v2 找一个真实对象兜底
+    with db() as conn:
+        conn.execute("DELETE FROM images WHERE bucket_id=? AND key='ok.png'", (row["id"],))
+    fallback = FakeS3(DATA, keys=("real-object.png",))
+    main.make_client = lambda r_: fallback
+    p = main.speed_probe(row)
+    check("★ 记录全失效 → 用 list_objects_v2 兜底测速", p["kbps"] > 0, p["message"])
+    ops = [c.get("op") for c in fallback.calls if c.get("op")]
+    check("  兜底确实调了 list_objects_v2", "list_objects_v2" in ops, ops)
+    check("  兜底测的是列出来的对象",
+          [c["Key"] for c in fallback.calls if "Key" in c][-1] == "real-object.png",
+          [c.get("Key") for c in fallback.calls])
+
+    # 2.7 桶里真的没有任何对象 → 无对象可测（不是故障）
+    with db() as conn:
+        conn.execute("DELETE FROM images WHERE bucket_id=?", (row["id"],))
+    main.make_client = lambda r_: FakeS3(DATA, keys=())
+    p = main.speed_probe(row)
+    check("桶内真的没对象 → 「无对象可测」", "无对象可测" in p["message"], p["message"])
+    check("  不算故障（kbps=0 但消息明确）", p["kbps"] == 0, p["kbps"])
+
+    # 复原：给 test 桶放回一张正常图
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES (?,?,?,?,?)",
+            (row["id"], "ok.png", "ok.png", len(DATA), "image/png"),
+        )
 
     print()
     print("=" * 70)
