@@ -56,6 +56,8 @@ HEALTH_LEVELS = [
 ]
 HEALTH_LABEL = {k: (label, cls) for k, label, cls in HEALTH_LEVELS}
 HEALTH_SEVERITY = {k: i for i, (k, _, _) in enumerate(HEALTH_LEVELS)}
+# 这些是「事故级」结论：即便桶已被自动停用，也要继续标红并计入故障
+FAULT_LEVELS = ("auth", "unreachable", "probe_failed")
 
 app = FastAPI(title="R2 Hub", docs_url=None, redoc_url=None)
 log = logging.getLogger("uvicorn.error")
@@ -255,11 +257,19 @@ def _classify_health(enabled, failed_count: int, last_checked: str, last_status:
                      speed_kbps: float, stored: str = "") -> str:
     """把桶的原始状态归成一个可展示的结论。
 
-    优先级：停用 > 鉴权失败 > 连不上 > 能连不能下 > 偏慢 > 有失败记录 > 正常。
+    优先级：故障(即使已自动停用) > 手动停用 > 其余巡检结论。
     优先用巡检写入的结论；老数据（没写过的）用字段兜底推断，保证历史桶也能显示。
+
+    ★ 「自动停用」和「手动停用」必须分开：
+      鉴权失败/连不上会被巡检自动停用（`enabled=0`），但那是事故，
+      要标红并进故障横幅，不能因为停用就变成灰色的「已停用」——那样会被
+      当成人为操作而被忽略。手动停用（用户自己关的）才显示灰色。
+      用户手动停用时 update_bucket 会清掉 last_health，所以这里靠 stored 区分。
     """
     if not enabled:
-        return "disabled"
+        # 只认巡检写下来的结论（stored）：用户手动停用时 update_bucket 会把它清空，
+        # 于是落成灰色「已停用」；自动停用则保留故障结论，继续标红。
+        return stored if stored in FAULT_LEVELS else "disabled"
     if stored in HEALTH_LABEL:
         return stored
     if not (last_checked or "").strip():
@@ -559,6 +569,9 @@ def list_buckets(_=Depends(auth)):
         reason = ""
         if health == "disabled" and stored and stored != "ok":
             reason = HEALTH_LABEL.get(stored, ("", ""))[0]
+        elif not enabled and health in FAULT_LEVELS:
+            # 自动停用的故障桶：「健康」列已经红了，这里补一句说明它同时被停用了
+            reason = "已自动停用（不再接新图）"
         out.append(
             {
                 "id": r["id"],
@@ -661,7 +674,8 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
             raise HTTPException(409, f"名称 {b.label} 已存在")
         conn.execute(
             """UPDATE buckets SET label=?, account_id=?, access_key_id=?, secret_access_key=?,
-               bucket=?, endpoint=?, public_base_url=?, path_style=?, enabled=?, check_interval_min=?, expire_days=? WHERE id=?""",
+               bucket=?, endpoint=?, public_base_url=?, path_style=?, enabled=?, check_interval_min=?,
+               expire_days=?, last_health=? WHERE id=?""",
             (
                 b.label.strip(),
                 b.account_id.strip() or row["account_id"],
@@ -674,6 +688,9 @@ def update_bucket(bid: int, b: BucketIn, _=Depends(auth)):
                 1 if b.enabled else 0,
                 int(b.check_interval_min or 0),
                 int(b.expire_days or 0),
+                # 用户手动停用 → 清掉自动写入的故障结论，让它显示成灰色「已停用」
+                # （不然手动关掉一个曾经鉴权失败的桶，会永远标红，看着像还在出事）
+                "" if not b.enabled else (row["last_health"] or ""),
                 bid,
             ),
         )

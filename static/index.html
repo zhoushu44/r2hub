@@ -426,7 +426,7 @@ async function loadBuckets() {
     const usedTotal = enabled.reduce((s, b) => s + (b.platform_bytes || 0), 0);
     const capTotal = enabled.length * MAX_GB * 1024 * 1024 * 1024;
     const pct = capTotal ? Math.min(100, usedTotal / capTotal * 100) : 0;
-    const dead = list.filter(b => !b.enabled).length;
+    const dead = list.filter(b => !b.enabled && !b.broken).length;
     const broken = list.filter(b => b.broken);
     const bad = list.filter(b => b.failed_count >= 5).length;
     const totalFiles = list.reduce((s, b) => s + (b.platform_count || 0), 0);

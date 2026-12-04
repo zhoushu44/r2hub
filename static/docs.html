@@ -398,9 +398,10 @@ Cache-Control: public, max-age=31536000, immutable</code></pre>
 <tr><td><code>slow</code></td><td>测速低于 <code>SPEED_MIN_KBPS</code>，仅告警不跳桶</td><td>否</td></tr>
 <tr><td><code>degraded</code></td><td>有失败记录但未达停用阈值</td><td>否</td></tr>
 <tr><td><code>unknown</code></td><td>还没巡检过</td><td>否</td></tr>
-<tr><td><code>disabled</code></td><td>已停用（失败次数达标后自动停）</td><td>否</td></tr>
+<tr><td><code>disabled</code></td><td>已停用（<b>手动</b>停用；自动停用的故障桶不会落到这里，见下）</td><td>否</td></tr>
 <tr><td><code>ok</code></td><td>正常</td><td>否</td></tr>
 </table>
+<div class="note">🚨 <b>自动停用 ≠ 已停用</b>：鉴权失败或连续失败达标时，系统会自动把桶 <code>enabled=0</code>（不再接新图），但<b>健康状态仍然保留故障结论并标红、照旧计入故障横幅</b>——停用是为了止损，不是为了把「出事了」藏起来。只有<b>你自己手动停用</b>时才会显示灰色「已停用」（主动停用会清掉自动写入的故障结论）。所以看到红字 = 需要处理，看到灰字 = 你自己关的。</div>
 <div class="note">🧹 记录与对象可能不同步：<code>/api/presign</code> 会先写平台记录、再由客户端 PUT 到 R2，若客户端上传失败（弱网最常见），就会留下「有记录、无对象」的空记录。这类记录访问 <code>/f/</code> 会 404，但<b>不代表桶坏了</b>。所以巡检测速会最多试 <code>SPEED_PROBE_TRIES</code> 条记录并写明「跳过 N 个失效记录」，全部失效才退回列 R2 真实对象兜底。</div>
 <div class="note">🧪 为什么选桶<b>不按速度排序</b>：实测两个不同账号的桶交叉取样各 10 轮，下载速度中位数只差 <b>0.8%</b>，而同一桶自身抖动有 <b>16~24%</b>（信噪比 0.08）。所有桶最终都由客户端最近的 Cloudflare 机房出图，R2 本身全球分布，<b>桶之间没有快慢之分</b>——按速度排序只会把噪声当信号、破坏轮询均摊。所以速度只用于诊断展示。</div>
 

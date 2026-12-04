@@ -408,12 +408,42 @@ def main_test():
     check("severity 可排序（鉴权失败最靠前）",
           data["test2"]["severity"] < data["test"]["severity"], "severity 顺序不对")
 
-    # 4.4 停用桶：显示「已停用（原因）」
+    # 4.4 ★ 自动停用（鉴权失败触发）→ 仍然标红、仍算故障（方案 B）
+    #     停用是为了不再往里上传，但不该把「出事了」这件事藏起来
     set_bucket("test2", enabled=0)
     data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
-    check("停用桶 health=disabled", data["test2"]["health"] == "disabled", data["test2"]["health"])
-    check("停用桶带停用原因", data["test2"]["health_reason"] == "鉴权失败", data["test2"]["health_reason"])
-    check("停用桶不算 broken", data["test2"]["broken"] is False, data["test2"]["broken"])
+    check("★ 自动停用的桶 health 仍为 auth（标红）", data["test2"]["health"] == "auth",
+          data["test2"]["health"])
+    check("  仍算 broken（进顶部故障横幅）", data["test2"]["broken"] is True, data["test2"]["broken"])
+    check("  标签仍是「鉴权失败」", data["test2"]["health_label"] == "鉴权失败",
+          data["test2"]["health_label"])
+    check("  原因说明它已被自动停用", "自动停用" in data["test2"]["health_reason"],
+          data["test2"]["health_reason"])
+
+    # 4.4b 连不上被自动停用 → 同样标红
+    set_bucket("test3", enabled=0, last_health="unreachable", last_status="连接超时")
+    data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
+    check("自动停用的连不上桶 → 仍标红 broken", data["test3"]["broken"] is True,
+          (data["test3"]["health"], data["test3"]["broken"]))
+    check("  health=unreachable", data["test3"]["health"] == "unreachable", data["test3"]["health"])
+
+    # 4.4c 手动停用（没有故障记录）→ 灰色「已停用」，不算故障
+    set_bucket("test", enabled=0, last_health="", last_status="ok")
+    data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
+    check("手动停用 → health=disabled（灰色）", data["test"]["health"] == "disabled",
+          data["test"]["health"])
+    check("  手动停用不算 broken", data["test"]["broken"] is False, data["test"]["broken"])
+
+    # 4.4d 通过 API 手动停用 → 自动清掉故障结论（否则手动关掉的桶会永远标红）
+    set_bucket("test2", enabled=1, last_health="auth", last_status="403 AccessDenied")
+    tid = [b for b in c2.get("/api/buckets", headers=H).json() if b["label"] == "test2"][0]["id"]
+    payload = {"label": "test2", "bucket": "b2", "enabled": False, "path_style": True}
+    rp = c2.put(f"/api/buckets/{tid}", json=payload, headers=H)
+    check("PUT /api/buckets/{id} 停用 → 200", rp.status_code == 200, rp.text[:120])
+    data = {b["label"]: b for b in c2.get("/api/buckets", headers=H).json()}
+    check("★ API 手动停用后 → 变灰色 disabled", data["test2"]["health"] == "disabled",
+          (data["test2"]["health"], data["test2"]["health_reason"]))
+    check("  不再算 broken", data["test2"]["broken"] is False, data["test2"]["broken"])
 
     # 4.5 老数据兜底：没写过 last_health 也能推断出结论
     set_bucket("test3", enabled=1, last_health="", last_status="ok | 0KB/s · 首字节5ms ⚠️慢(<100)",
