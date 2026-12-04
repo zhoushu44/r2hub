@@ -89,6 +89,8 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
     <a href="#presign"><span class="lbl">预签名直传</span></a>
     <a href="#smart-upload"><span class="lbl">统一上传入口</span></a>
     <a href="#links"><span class="lbl">图片链接说明</span></a>
+    <a href="#range"><span class="lbl">Range / 断点续传</span></a>
+    <a href="#bucket-health"><span class="lbl">桶健康分级</span></a>
     <a href="#errors"><span class="lbl">错误码</span></a>
     <div class="cap">工具</div>
     <a href="#picgo"><span class="lbl">PicGo 配置</span></a>
@@ -163,6 +165,9 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <tr><td><code>SMART_THRESHOLD_MB</code></td><td><code>1</code></td><td><code>/smart_upload</code> 的直传阈值：≥ 此大小返回 <code>upload_url</code> 两步直传，&lt; 此大小服务器中转</td></tr>
 <tr><td><code>SMART_UPLOAD</code></td><td><code>1</code></td><td>设 <code>0</code> 关闭 smart_upload 自动分流（全部走中转）</td></tr>
 <tr><td><code>UNHEALTHY_FAILS</code></td><td><code>5</code></td><td>连续失败次数达到后标记异常优先跳过</td></tr>
+<tr><td><code>SPEED_PROBE_BYTES</code></td><td><code>262144</code></td><td>巡检测速探针读取的字节数（默认 256KB）。探针用于发现「连得上但出图慢」的桶，只消耗 1 次 Class B</td></tr>
+<tr><td><code>SPEED_MIN_KBPS</code></td><td><code>100</code></td><td>测速低于此值在后台标「偏慢」黄色告警。<b>只用于诊断展示，不参与选路</b>——实测各桶速度在统计上不可区分（组间差 0.8% vs 组内抖动 16~24%）</td></tr>
+<tr><td><code>APP_VERSION</code></td><td><code>1.3</code></td><td>版本号，会在 <code>/health</code> 里返回，用于确认升级是否生效</td></tr>
 <tr><td><code>WORKERS</code></td><td><code>1</code></td><td>uvicorn 进程数；多进程建议配 PostgreSQL</td></tr>
 <tr><td><code>DATABASE_URL</code></td><td>空 = SQLite</td><td>PostgreSQL 连接串（多 worker 高并发）</td></tr>
 </table>
@@ -171,14 +176,14 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <h2 id="api">接口总览</h2>
 <table>
 <tr><th style="width:200px">接口</th><th>鉴权</th><th>说明</th></tr>
-<tr><td><span class="method get">GET</span><code>/health</code></td><td><span class="tag pub">公开</span></td><td>健康检查</td></tr>
+<tr><td><span class="method get">GET</span><code>/health</code></td><td><span class="tag pub">公开</span></td><td>健康检查，返回 <code>status</code> / <code>version</code> / <code>features</code></td></tr>
 <tr><td><span class="method post">POST</span><code>/upload</code></td><td><span class="tag auth">API Key</span></td><td>multipart 上传单张图片（经服务器中转）</td></tr>
 <tr><td><span class="method post">POST</span><code>/smart_upload</code></td><td><span class="tag auth">API Key</span></td><td><b>统一入口（推荐）</b>：小文件自动中转、大文件自动改走直传</td></tr>
 <tr><td><span class="method post">POST</span><code>/api/presign</code></td><td><span class="tag auth">API Key</span></td><td>获取预签名直传地址</td></tr>
 <tr><td><span class="method put">PUT</span><code>{upload_url}</code></td><td>签名自带</td><td>直传字节到 Cloudflare</td></tr>
 <tr><td><span class="method post">POST</span><code>/api/presign/confirm</code></td><td><span class="tag auth">API Key</span></td><td>可选：回报真实大小</td></tr>
-<tr><td><span class="method get">GET</span><code>/b/{key}</code></td><td><span class="tag pub">公开</span></td><td>统一短链，302 跳转或代理输出</td></tr>
-<tr><td><span class="method get">GET</span><code>/f/{label}/{key}</code></td><td><span class="tag pub">公开</span></td><td>指定桶的代理下载</td></tr>
+<tr><td><span class="method get">GET</span><code>/b/{key}</code></td><td><span class="tag pub">公开</span></td><td>统一短链，302 跳转或代理输出。<b>支持 Range</b></td></tr>
+<tr><td><span class="method get">GET</span><code>/f/{label}/{key}</code></td><td><span class="tag pub">公开</span></td><td>指定桶的代理下载。<b>支持 Range / 断点续传</b></td></tr>
 <tr><td><span class="method get">GET</span><code>/api/images</code></td><td><span class="tag auth">管理员</span></td><td>上传记录分页列表（默认 50/页）</td></tr>
 <tr><td><span class="method del">DEL</span><code>/api/images/{id}</code></td><td><span class="tag auth">管理员</span></td><td>删除记录并删除云端对象</td></tr>
 <tr><td><span class="method post">POST</span><code>/api/buckets/bulk</code></td><td><span class="tag auth">管理员</span></td><td>批量导入已有 AK/SK 的桶（JSON 数组）</td></tr>
@@ -348,12 +353,62 @@ print(p["url"])         # 最终直链</code></pre>
 </table>
 <div class="note">🔁 短链为什么永久：<code>/b/{key}</code> 由 r2hub 数据库实时解析到「key 当前所在的桶」，桶换了/账号封了只要图片还在平台内，短链 302 的目标自动跟着变。把 <code>short_url</code> 存进业务库，比存 <code>url</code> 更抗账号风险。</div>
 
+<h2 id="range">Range / 断点续传（v1.3 新增）</h2>
+<p>两个出图通道（<code>/f/{桶}/{key}</code> 和 <code>/b/{key}</code> 的代理模式）都会把客户端的 <code>Range</code> 头<b>原样透传给 R2</b>，并按标准返回分段响应。对弱网、跨境、代理不稳的场景很关键——以前客户端断线重试会<b>从第 0 字节重下</b>，链路一抖就永远下不完。</p>
+<pre><code># 取前 1KB
+curl -i -H "Range: bytes=0-1023" http://你的地址:8100/f/桶名/images/xxx.png
+
+HTTP/1.1 206 Partial Content
+Accept-Ranges: bytes
+Content-Range: bytes 0-1023/1568810
+Content-Length: 1024
+ETag: "…"
+Cache-Control: public, max-age=31536000, immutable</code></pre>
+<table>
+<tr><th style="width:260px">请求</th><th>响应</th></tr>
+<tr><td>不带 <code>Range</code></td><td><code>200</code> + 全量，带 <code>Accept-Ranges: bytes</code></td></tr>
+<tr><td><code>Range: bytes=0-1023</code></td><td><code>206</code> + <code>Content-Range: bytes 0-1023/总长</code></td></tr>
+<tr><td><code>Range: bytes=1000000-</code>（开放式）</td><td><code>206</code>，从该偏移到结尾</td></tr>
+<tr><td><code>Range: bytes=-500</code>（末尾 500 字节）</td><td><code>206</code>，只回尾部</td></tr>
+<tr><td><code>HEAD</code></td><td><code>200</code>，只回头不带 body（带 <code>Range</code> 时为 <code>206</code>）</td></tr>
+<tr><td>起点超过文件长度</td><td><code>416</code> + <code>Content-Range: bytes */总长</code></td></tr>
+</table>
+<div class="note">✅ 续传不会把文件搞坏：服务端把分段字节流原样接力，客户端按 <code>.part</code> 累计即可。本站自带的 <code>tools/robust_dl.py</code> 就是这套逻辑的参考实现（强制 IPv4 + Range 续传 + 低速熔断），已用 8MB 对象做过端到端验证（断在 3MB 处续传后 SHA256 与原文件一致）。</div>
+
+<h2 id="bucket-health">桶健康分级（v1.3 新增）</h2>
+<p><code>GET /api/buckets</code> 的每个桶新增健康字段，用于在后台把<b>真正坏掉的桶</b>显示出来：</p>
+<table>
+<tr><th style="width:170px">字段</th><th>说明</th></tr>
+<tr><td><code>health</code></td><td>分级结论，取值见下表</td></tr>
+<tr><td><code>health_label</code></td><td>中文标签，可直接展示</td></tr>
+<tr><td><code>health_cls</code></td><td>前端样式类（<code>okc</code> / <code>warn</code> / <code>err</code> / <code>muted</code>）</td></tr>
+<tr><td><code>health_reason</code></td><td>停用桶的原始原因，如「已停用 / 鉴权失败」</td></tr>
+<tr><td><code>broken</code></td><td><code>true</code> = 已故障，上传会自动跳过</td></tr>
+<tr><td><code>severity</code></td><td>严重度序号，越小越严重，用于排序置顶</td></tr>
+<tr><td><code>last_speed_kbps</code></td><td>巡检测速结果（KB/s），仅用于诊断展示</td></tr>
+<tr><td><code>last_ttfb_ms</code></td><td>测速探针首字节耗时（毫秒）</td></tr>
+</table>
+<table>
+<tr><th style="width:150px">health</th><th>含义</th><th>broken</th></tr>
+<tr><td><code>auth</code></td><td>鉴权失败（401/403/签名错误）</td><td>是</td></tr>
+<tr><td><code>unreachable</code></td><td>连不上（网络/endpoint 失效）</td><td>是</td></tr>
+<tr><td><code>probe_failed</code></td><td><b>能连不能下</b>：HeadBucket 通过但实际取对象失败</td><td>是</td></tr>
+<tr><td><code>slow</code></td><td>测速低于 <code>SPEED_MIN_KBPS</code>，仅告警不跳桶</td><td>否</td></tr>
+<tr><td><code>degraded</code></td><td>有失败记录但未达停用阈值</td><td>否</td></tr>
+<tr><td><code>unknown</code></td><td>还没巡检过</td><td>否</td></tr>
+<tr><td><code>disabled</code></td><td>已停用（失败次数达标后自动停）</td><td>否</td></tr>
+<tr><td><code>ok</code></td><td>正常</td><td>否</td></tr>
+</table>
+<div class="note">🧪 为什么选桶<b>不按速度排序</b>：实测两个不同账号的桶交叉取样各 10 轮，下载速度中位数只差 <b>0.8%</b>，而同一桶自身抖动有 <b>16~24%</b>（信噪比 0.08）。所有桶最终都由客户端最近的 Cloudflare 机房出图，R2 本身全球分布，<b>桶之间没有快慢之分</b>——按速度排序只会把噪声当信号、破坏轮询均摊。所以速度只用于诊断展示。</div>
+
 <h2 id="errors">错误码</h2>
 <table>
 <tr><th style="width:110px">状态码</th><th>含义</th></tr>
 <tr><td>400</td><td>参数缺失 / 没有可用桶</td></tr>
 <tr><td>401</td><td>密钥无效或被停用</td></tr>
+<tr><td>404</td><td>图片不存在 / 桶标签不存在</td></tr>
 <tr><td>413</td><td>超过 MAX_UPLOAD_MB 上限</td></tr>
+<tr><td>416</td><td><code>Range</code> 起点超过文件长度（响应带 <code>Content-Range: bytes */总长</code>）</td></tr>
 <tr><td>502</td><td>所有候选桶均失败 / 签名生成失败（详情见 detail 字段）</td></tr>
 </table>
 
@@ -366,7 +421,7 @@ print(p["url"])         # 最终直链</code></pre>
 <tr><td>自定义请求头</td><td><code>{"Authorization": "Bearer r2h_你的密钥"}</code></td></tr>
 </table>
 
-<p class="muted" style="margin-top:44px;font-size:12.5px">R2 Hub v1.2 · 单用户多账号 R2 聚合图床 · 轮询分发 / 故障切换 / 容量配额 / 自动巡检</p>
+<p class="muted" style="margin-top:44px;font-size:12.5px">R2 Hub v1.3 · 单用户多账号 R2 聚合图床 · 轮询分发 / 故障切换 / 容量配额 / 自动巡检 / Range 续传 / 桶健康分级</p>
 </div>
 
 <script>
