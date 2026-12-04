@@ -167,6 +167,7 @@ pre code{background:none;border:none;padding:0;color:#334155;font-size:12.5px}
 <tr><td><code>UNHEALTHY_FAILS</code></td><td><code>5</code></td><td>连续失败次数达到后标记异常优先跳过</td></tr>
 <tr><td><code>SPEED_PROBE_BYTES</code></td><td><code>262144</code></td><td>巡检测速探针读取的字节数（默认 256KB）。探针用于发现「连得上但出图慢」的桶，只消耗 1 次 Class B</td></tr>
 <tr><td><code>SPEED_PROBE_TRIES</code></td><td><code>5</code></td><td>探针最多试几条平台记录。平台记录与 R2 对象可能不同步（预签名上传失败、对象被外部删除），最新记录未必真存在，探针会跳过失效记录继续试；全部失效时退回 <code>list_objects_v2</code> 兜底，避免把「记录失效」误判成「桶坏了」</td></tr>
+<tr><td><code>MIN_PROBE_BODY</code></td><td><code>65536</code></td><td>探针读回的字节数少于此值时不计算速度。只有几十~几百字节的小图，耗时几乎全是网络延迟，算出 0.1KB/s 这种数字会把正常桶误判成慢桶；不足时标记「对象过小」并按正常处理</td></tr>
 <tr><td><code>SPEED_MIN_KBPS</code></td><td><code>100</code></td><td>测速低于此值在后台标「偏慢」黄色告警。<b>只用于诊断展示，不参与选路</b>——实测各桶速度在统计上不可区分（组间差 0.8% vs 组内抖动 16~24%）</td></tr>
 <tr><td><code>APP_VERSION</code></td><td><code>1.3</code></td><td>版本号，会在 <code>/health</code> 里返回，用于确认升级是否生效</td></tr>
 <tr><td><code>WORKERS</code></td><td><code>1</code></td><td>uvicorn 进程数；多进程建议配 PostgreSQL</td></tr>

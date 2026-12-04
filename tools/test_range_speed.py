@@ -59,23 +59,35 @@ class FakeBody:
 class FakeS3:
     """最小可用的 R2/S3 替身，正确实现 Range 语义"""
 
-    def __init__(self, content, delay=0.0, fail_code=None, keys=("ok.png",)):
+    def __init__(self, content, delay=0.0, fail_code=None, keys=("ok.png",), objects=None):
         self.content = content
         self.delay = delay
         self.fail_code = fail_code
         self.keys = set(keys)
+        self.objects = dict(objects or {})   # key -> bytes，用于「多对象不同大小」的用例
         self.calls = []
+
+    def head_bucket(self, Bucket):
+        self.calls.append({"op": "head_bucket", "Bucket": Bucket})
+        if self.fail_code:
+            raise ClientError({"Error": {"Code": self.fail_code, "Message": "boom"}}, "HeadBucket")
+        return {}
 
     def get_object(self, Bucket, Key, Range=None):
         self.calls.append({"Bucket": Bucket, "Key": Key, "Range": Range})
         if self.fail_code:
             raise ClientError({"Error": {"Code": self.fail_code, "Message": "boom"}}, "GetObject")
-        if Key not in self.keys:
-            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+        if self.objects:
+            if Key not in self.objects:
+                raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+            body = self.objects[Key]
+        else:
+            if Key not in self.keys:
+                raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
+            body = self.content
         if self.delay:
             time.sleep(self.delay)
 
-        body = self.content
         resp = {
             "Body": FakeBody(body),
             "ContentLength": len(body),
@@ -109,7 +121,11 @@ class FakeS3:
         self.calls.append({"op": "list_objects_v2", "Bucket": Bucket, "MaxKeys": MaxKeys})
         if self.fail_code:
             raise ClientError({"Error": {"Code": self.fail_code, "Message": "boom"}}, "ListObjectsV2")
-        return {"Contents": [{"Key": k} for k in sorted(self.keys)][:MaxKeys]}
+        if self.objects:
+            items = [{"Key": k, "Size": len(v)} for k, v in sorted(self.objects.items())]
+        else:
+            items = [{"Key": k, "Size": len(self.content)} for k in sorted(self.keys)]
+        return {"Contents": items[:MaxKeys]}
 
 
 def seed_bucket(label="test", pub="", speeds=(0, 20, 300)):
@@ -291,12 +307,46 @@ def main_test():
     check("桶内真的没对象 → 「无对象可测」", "无对象可测" in p["message"], p["message"])
     check("  不算故障（kbps=0 但消息明确）", p["kbps"] == 0, p["kbps"])
 
+    # 2.8 ★ 兜底要挑「最大的对象」，不能拿几十字节的小图算吞吐
+    #     生产上就踩过：兜底拿到 70B 的 hello.png，算出 0.1KB/s，把正常桶判成慢桶
+    tiny = b"x" * 70
+    big = b"y" * (256 * 1024)
+    main.make_client = lambda r_: FakeS3(DATA, objects={"a-tiny.png": tiny, "z-big.png": big})
+    p = main.speed_probe(row)
+    check("★ 兜底挑最大对象（不是字典序第一）", p["kbps"] > 0, p["message"])
+    check("  未因小图被判定为 insufficient", not p.get("insufficient"), p)
+
+    # 2.9 桶里只有小图 → 测不出速度，标记 insufficient（调用方不该据此判故障）
+    main.make_client = lambda r_: FakeS3(DATA, objects={"only-tiny.png": tiny})
+    p = main.speed_probe(row)
+    check("只有小图 → insufficient=True", p.get("insufficient") is True, p)
+    check("  消息写明对象过小", "对象过小" in p["message"], p["message"])
+    check("  kbps 归零（不给出误导性速度）", p["kbps"] == 0, p["kbps"])
+
+    # 2.10 巡检链路：只有小图的桶不能因此被判成 probe_failed
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES (?,?,?,?,?)",
+            (row["id"], "only-tiny.png", "only-tiny.png", len(tiny), "image/png"),
+        )
+    main.make_client = lambda r_: FakeS3(DATA, objects={"only-tiny.png": tiny})
+    _orig_head = main.head_bucket
+    main.head_bucket = lambda r: {"ok": True, "message": "连接成功"}   # head_bucket 在 s3util 里，单独打桩
+    main._check_all_sync()
+    main.head_bucket = _orig_head
+    with db() as conn:
+        rc = conn.execute("SELECT last_health,last_status FROM buckets WHERE label='test'").fetchone()
+    check("★ 只有小图的桶巡检后 health=ok（不误报）", rc["last_health"] == "ok", rc["last_health"])
+    check("  状态里能看到「对象过小」", "对象过小" in (rc["last_status"] or ""), rc["last_status"])
+
     # 复原：给 test 桶放回一张正常图
     with db() as conn:
+        conn.execute("DELETE FROM images WHERE bucket_id=?", (row["id"],))
         conn.execute(
             "INSERT INTO images(bucket_id,key,filename,size,content_type) VALUES (?,?,?,?,?)",
             (row["id"], "ok.png", "ok.png", len(DATA), "image/png"),
         )
+        conn.execute("UPDATE buckets SET failed_count=0, enabled=1 WHERE id=?", (row["id"],))
 
     print()
     print("=" * 70)

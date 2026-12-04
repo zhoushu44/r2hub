@@ -38,6 +38,8 @@ IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 # 健康检查里的测速探针：只读对象头部 256KB，几乎不耗流量/配额
 SPEED_PROBE_BYTES = int(os.environ.get("SPEED_PROBE_BYTES", str(256 * 1024)))
 SPEED_PROBE_TRIES = int(os.environ.get("SPEED_PROBE_TRIES", "5"))
+# 探针读回来的字节数少于此值时不算速度：小对象的耗时几乎全是延迟，算出来没有意义
+MIN_PROBE_BODY = int(os.environ.get("MIN_PROBE_BODY", "65536"))
 SPEED_MIN_KBPS = float(os.environ.get("SPEED_MIN_KBPS", "100"))
 
 # 桶健康分级：只用于「把真正坏掉的桶显示出来」，不参与选路。
@@ -306,8 +308,10 @@ def speed_probe(row) -> dict:
 
     if obj is None:
         # 兜底：从 R2 直接列一个真实对象（ListObjects 是 Class A，只在记录失效时才用）
+        # 取「最大的那个」而不是字典序第一——小对象（几十字节）的耗时全是延迟，
+        # 拿来算吞吐会得出 0.1KB/s 这种毫无意义的数字，进而误判成慢桶。
         try:
-            lst = cl.list_objects_v2(Bucket=row["bucket"], MaxKeys=1)
+            lst = cl.list_objects_v2(Bucket=row["bucket"], MaxKeys=1000)
             contents = lst.get("Contents") or []
         except Exception as e:
             if not rows:
@@ -315,7 +319,7 @@ def speed_probe(row) -> dict:
             return {"kbps": 0.0, "ttfb_ms": 0, "message": f"测速失败: {str(e)[:100]}"}
         if not contents:
             return {"kbps": 0.0, "ttfb_ms": 0, "message": "无对象可测"}
-        k = contents[0]["Key"]
+        k = max(contents, key=lambda o: o.get("Size") or 0)["Key"]
         t0 = _t.time()
         try:
             obj = cl.get_object(Bucket=row["bucket"], Key=k, Range=rng)
@@ -326,11 +330,22 @@ def speed_probe(row) -> dict:
     body = obj["Body"].read()
     el = max(_t.time() - t0, 1e-6)
     kbps = len(body) / 1024.0 / el
-    slow = kbps < SPEED_MIN_KBPS
     note = f" · 跳过{skipped}个失效记录" if skipped else ""
+
+    # 桶里只有几十字节的小图时，吞吐测不出来（耗时全是延迟），不能据此判慢
+    if len(body) < MIN_PROBE_BODY:
+        return {
+            "kbps": 0.0,
+            "ttfb_ms": ttfb_ms,
+            "insufficient": True,
+            "message": f"对象过小({len(body)}B)不足以测速 · 首字节{ttfb_ms}ms{note}",
+        }
+
+    slow = kbps < SPEED_MIN_KBPS
     return {
         "kbps": round(kbps, 1),
         "ttfb_ms": ttfb_ms,
+        "insufficient": False,
         "message": f"{kbps:.0f}KB/s · 首字节{ttfb_ms}ms"
         + (f" ⚠️慢(<{SPEED_MIN_KBPS:.0f})" if slow else "")
         + note,
@@ -365,7 +380,10 @@ def _check_all_sync(only_due: bool = False) -> list:
             result["speed_kbps"] = probe["kbps"]
             result["ttfb_ms"] = probe["ttfb_ms"]
             result["message"] = f'{result["message"]} | {probe["message"]}'
-            if probe["kbps"] <= 0 and "失败" in probe["message"]:
+            if probe.get("insufficient"):
+                # 桶里只有小图，测不出速度 —— 无法判定，不误报成故障
+                result["health"] = "ok"
+            elif probe["kbps"] <= 0 and "失败" in probe["message"]:
                 result["health"] = "probe_failed"
             elif probe["kbps"] < SPEED_MIN_KBPS:
                 result["health"] = "slow"
