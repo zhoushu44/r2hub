@@ -25,6 +25,7 @@ MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "50"))
 MAX_BUCKET_GB = float(os.environ.get("MAX_BUCKET_GB", "9.5"))
 UNHEALTHY_FAILS = int(os.environ.get("UNHEALTHY_FAILS", "5"))
 CHECK_INTERVAL_MIN = int(os.environ.get("CHECK_INTERVAL_MIN", "1440"))  # default daily: HeadBucket costs Class B quota
+APP_VERSION = os.environ.get("APP_VERSION", "1.3")
 LINK_MODE = os.environ.get("LINK_MODE", "redirect").lower()
 THREADPOOL_TOKENS = int(os.environ.get("THREADPOOL_TOKENS", "100"))
 # Public entry used when building short_url/proxied_url. When set (e.g. behind nginx),
@@ -200,7 +201,12 @@ def delete_key(kid: int, _=Depends(auth)):
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    # 带上版本与能力标记，方便升级后一眼确认新版本是否真的跑起来了
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "features": ["range", "health_grade", "immutable_cache"],
+    }
 
 
 @app.get("/api/me")

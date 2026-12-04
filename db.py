@@ -100,8 +100,7 @@ def db():
             conn.close()
 
 
-SQLITE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS buckets (
+SQLITE_SCHEMA = """CREATE TABLE IF NOT EXISTS buckets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     label TEXT UNIQUE NOT NULL,
     account_id TEXT NOT NULL DEFAULT '',
@@ -236,6 +235,20 @@ PG_SCHEMA = [
     )""",
 ]
 
+# 与 SQLite 分支等价的列级迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的老表补列，
+# 升级到 v1.3 的 PG 实例必须靠这里补 last_speed_kbps / last_ttfb_ms / last_health。
+# 幂等：ADD COLUMN IF NOT EXISTS。
+PG_MIGRATIONS = [
+    ("buckets", "failed_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("buckets", "last_checked", "TEXT NOT NULL DEFAULT ''"),
+    ("buckets", "last_status", "TEXT NOT NULL DEFAULT ''"),
+    ("buckets", "last_speed_kbps", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
+    ("buckets", "last_ttfb_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("buckets", "last_health", "TEXT NOT NULL DEFAULT ''"),
+    ("buckets", "check_interval_min", "INTEGER NOT NULL DEFAULT 0"),
+    ("buckets", "expire_days", "INTEGER NOT NULL DEFAULT 0"),
+]
+
 
 def get_meta(conn, key: str, default: str = "") -> str:
     row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
@@ -266,6 +279,19 @@ def init_db():
                     if "already exists" in str(e):
                         break
                     _t.sleep(0.5)
+        # CREATE TABLE IF NOT EXISTS 不会给「已存在的老表」加列，
+        # 这里补上与 SQLite 分支等价的列级迁移（PG 9.6+ 支持 ADD COLUMN IF NOT EXISTS）
+        for attempt in range(20):
+            try:
+                with _pg().connection() as c:
+                    for table, col, ddl in PG_MIGRATIONS:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {ddl}")
+                    c.commit()
+                break
+            except Exception as e:
+                if attempt == 19:
+                    raise
+                _t.sleep(0.5)
         return
     conn = _connect_sqlite()
     try:
