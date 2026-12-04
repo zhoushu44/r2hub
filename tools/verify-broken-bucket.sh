@@ -1,12 +1,13 @@
 set -u
 B="http://127.0.0.1:8132"
-echo "==== 用生产库副本起一个临时实例（8132），验证「真坏桶能不能显示出来」 ===="
+IMG=$(docker inspect r2hub --format '{{.Config.Image}}')
+echo "==== 用生产库副本起一个临时实例（8132），验证「真坏桶能不能显示出来」（镜像 $IMG） ===="
 docker rm -f r2hub-t1 >/dev/null 2>&1
 rm -rf /tmp/testdb && mkdir -p /tmp/testdb
 cp /opt/r2hub/data/r2hub.db /tmp/testdb/r2hub.db
 echo "  库副本: $(stat -c%s /tmp/testdb/r2hub.db) B"
 
-docker run -d --name r2hub-t1 -p 8132:8100 -v /tmp/testdb:/data --env-file /opt/r2hub/r2hub.env zhoushu1/r2hub:1.3 >/dev/null
+docker run -d --name r2hub-t1 -p 8132:8100 -v /tmp/testdb:/data --env-file /opt/r2hub/r2hub.env "$IMG" >/dev/null
 for i in $(seq 1 20); do
   curl -s --max-time 2 "$B/health" >/dev/null 2>&1 && break
   sleep 1
