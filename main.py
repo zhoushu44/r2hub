@@ -217,7 +217,16 @@ def me(_=Depends(auth)):
     return {"ok": True}
 
 
-AUTH_ERROR_MARKS = ("401", "403", "signaturedoesnotmatch", "invalidaccesskeyid", "accessdenied", "invalidtoken")
+# 判定「是凭证问题」而不是「网络连不上」的标记。
+# R2 上错误密钥的两种真实表现：
+#   真 key + 错 secret → 403 SignatureDoesNotMatch
+#   错的/残缺 access key → 400 InvalidArgument + "Credential access key has length 19, should be 32"
+# 后者虽然不是 403，但显然是凭证问题，所以把 message 里的关键词也纳入判定。
+AUTH_ERROR_MARKS = (
+    "401", "403",
+    "signaturedoesnotmatch", "invalidaccesskeyid", "accessdenied", "invalidtoken",
+    "credential", "unauthorized", "not authorized",
+)
 
 
 def _is_auth_error(message: str) -> bool:

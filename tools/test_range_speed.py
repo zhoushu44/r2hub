@@ -504,6 +504,25 @@ def main_test():
     check("桶不存在 → NoSuchBucket 透出", "NoSuchBucket" in r["message"], r["message"])
     check("  不算鉴权失败", main._is_auth_error(r["message"]) is False, r["message"])
 
+    # 5.7 ★ R2 的另一种真实形态：错的 access key 给 400 InvalidArgument +
+    #     "Credential access key has length 19, should be 32" —— 是凭证问题，不是连不上
+    cred = ClientError(
+        {"Error": {"Code": "InvalidArgument",
+                   "Message": "Credential access key has length 19, should be 32"},
+         "ResponseMetadata": {"HTTPStatusCode": 400}},
+        "ListObjectsV2",
+    )
+    cc = HeadFail(cerr(400, "400"), cred)
+    s3util.make_client = lambda r_: cc
+    r = s3util.head_bucket({"bucket": "b", "label": "l"})
+    check("★ 400 InvalidArgument + Credential 说明 → 判为鉴权失败",
+          main._is_auth_error(r["message"]) is True, r["message"])
+    check("  Message 被带出来（不然无从判断）", "should be 32" in r["message"], r["message"])
+
+    # 5.8 真 key + 错 secret 的真实形态：403 SignatureDoesNotMatch
+    check("403 SignatureDoesNotMatch 判为鉴权失败",
+          main._is_auth_error("403 SignatureDoesNotMatch The request signature we calculated") is True)
+
     s3util.make_client = orig_mc
 
     print()

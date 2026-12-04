@@ -126,12 +126,15 @@ def head_bucket(b) -> dict:
                 return {"ok": True, "message": "连接成功"}   # 能列就说明桶是通的
             except ClientError as e2:
                 c2 = e2.response.get("Error", {}).get("Code", "")
+                m2 = e2.response.get("Error", {}).get("Message", "")
                 s2 = e2.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-                return {"ok": False, "message": f"{s2} {c2}"}
+                # 带上 Message：R2 对「错的 access key」给的是 400 InvalidArgument +
+                # "Credential access key has length 19, should be 32"，光看码认不出是凭证问题
+                return {"ok": False, "message": f"{s2} {c2} {m2}".strip()}
             except Exception as e2:
                 return {"ok": False, "message": str(e2)[:300]}
 
-        return {"ok": False, "message": f"{status} {code}"}
+        return {"ok": False, "message": f"{status} {code} {e.response.get('Error', {}).get('Message', '')}".strip()}
     except Exception as e:
         return {"ok": False, "message": str(e)[:300]}
 
